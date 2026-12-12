@@ -5,7 +5,7 @@ use anviksha_core::CaseId;
 use crate::api_client::ApiCaseSummary;
 use crate::backend::{
     AdvancedSearchRequest, CapabilityAvailability, CliBackend, CliFindingView, DeepSearchRequest,
-    SearchExecutionOutcome, ADVANCED_SEARCH_SCOPES, DEEP_SEARCH_SCOPES,
+    DeepSearchScope, SearchExecutionOutcome, ADVANCED_SEARCH_SCOPES, DEEP_SEARCH_SCOPES,
 };
 use crate::cli::{
     AuthArgs, AuthCommand, CasesArgs, CasesCommand, NormalSearchArgs, ScopeTargetArgs,
@@ -161,17 +161,31 @@ pub fn run_deep_search_interactive(
     }
 
     let items: Vec<MenuDisplayItem<'_>> = DEEP_SEARCH_SCOPES
-        .iter()
-        .enumerate()
-        .map(|(i, s)| MenuDisplayItem {
-            number: i + 1,
-            label: s.label(),
-            description: match backend.deep_scope_capability(*s) {
-                CapabilityAvailability::Supported => "Supported",
-                CapabilityAvailability::Unsupported { reason } => reason,
-            },
-        })
-        .collect();
+            .iter()
+            .enumerate()
+            .map(|(i, s)| MenuDisplayItem {
+                number: i + 1,
+                label: s.label(),
+                description: match backend.deep_scope_capability(*s) {
+                    CapabilityAvailability::Supported => match s {
+                        DeepSearchScope::PublicPostsAndComments => {
+                            "Supported for Bluesky handles/URLs and allowlisted Mastodon instances"
+                        }
+                        DeepSearchScope::EngagementInformation => {
+                            "Supported for Bluesky & Mastodon public engagement (reposts/boosts lack timestamps on public APIs)"
+                        }
+                        DeepSearchScope::PublicMediaReferences => {
+                            "Supported for Bluesky & Mastodon public media URL references only (no downloads)"
+                        }
+                        DeepSearchScope::HistoricalActivity => {
+                            "Supported via ANVIKSHA snapshots; uncaptured deleted content unavailable"
+                        }
+                        DeepSearchScope::EvidenceBackedTimeline => "Supported",
+                    },
+                    CapabilityAvailability::Unsupported { reason } => reason,
+                },
+            })
+            .collect();
 
     loop {
         let choice = match term.select_from_list("Select Deep Search Focus", &items, true) {
@@ -204,13 +218,19 @@ pub fn run_deep_search_interactive(
         let url_kind_items = [
             MenuDisplayItem {
                 number: 1,
-                label: "Post URL",
-                description: "Inspect a specific public post, comments, media, and engagement",
+                label: "Post / Status URL",
+                description: "Inspect a public Bluesky post, Mastodon status, or Reddit post URL (/r/<sub>/comments/<id>), replies, media refs, and engagement",
             },
             MenuDisplayItem {
                 number: 2,
-                label: "Profile URL",
-                description: "Inspect public posting history and preserved snapshots for a profile",
+                label: "Profile / Subreddit URL",
+                description:
+                    "Inspect a public Bluesky profile, allowlisted Mastodon profile, or Reddit /user/<name> or /r/<subreddit> URL",
+            },
+            MenuDisplayItem {
+                number: 3,
+                label: "Handle / Username",
+                description: "Inspect a Bluesky ATProto handle, Mastodon default-instance username, or Reddit username",
             },
         ];
 
@@ -226,12 +246,19 @@ pub fn run_deep_search_interactive(
 
         let ext_kind = match target_kind_act {
             MenuAction::Select(0) => ExtendedInputKind::PostUrl,
-            MenuAction::Select(_) => ExtendedInputKind::ProfileUrl,
+            MenuAction::Select(1) => ExtendedInputKind::ProfileUrl,
+            MenuAction::Select(_) => ExtendedInputKind::Username,
             MenuAction::Back => continue,
             MenuAction::Exit => return Ok(WorkflowExit::ExitApp),
         };
 
-        let raw_url = term.read_line("Enter public URL (http:// or https://): ")?;
+        let prompt = match ext_kind {
+            ExtendedInputKind::Username => {
+                "Enter ATProto handle, Mastodon local username, or Reddit username: "
+            }
+            _ => "Enter public https:// URL (Bluesky, allowlisted Mastodon, or Reddit /user/ or /r/): ",
+        };
+        let raw_url = term.read_line(prompt)?;
         let target = match validate_extended_input(ext_kind, &raw_url) {
             Ok(v) => v,
             Err(err) => {
@@ -303,7 +330,8 @@ pub fn run_deep_search_direct(
     })?;
 
     let target = validate_extended_input(ExtendedInputKind::PostUrl, raw_target)
-        .or_else(|_| validate_extended_input(ExtendedInputKind::ProfileUrl, raw_target))?;
+        .or_else(|_| validate_extended_input(ExtendedInputKind::ProfileUrl, raw_target))
+        .or_else(|_| validate_extended_input(ExtendedInputKind::Username, raw_target))?;
 
     if !args.confirm {
         term.write_line(&format!(

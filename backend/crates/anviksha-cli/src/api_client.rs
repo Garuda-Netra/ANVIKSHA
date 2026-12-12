@@ -87,6 +87,31 @@ impl fmt::Debug for StartInvestigationPayload<'_> {
     }
 }
 
+/// Typed Deep Search execution request body (`POST /api/v1/cases/{case_id}/deep-investigations`).
+#[derive(Clone, Serialize)]
+pub struct StartDeepInvestigationPayload<'a> {
+    pub investigation_id: &'a str,
+    pub capability: &'a str,
+    pub input_kind: &'a str,
+    pub input_value: &'a str,
+    pub allow_media_download: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_connectors: Option<Vec<String>>,
+}
+
+impl fmt::Debug for StartDeepInvestigationPayload<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartDeepInvestigationPayload")
+            .field("investigation_id", &self.investigation_id)
+            .field("capability", &self.capability)
+            .field("input_kind", &self.input_kind)
+            .field("input_value", &"[REDACTED]")
+            .field("allow_media_download", &self.allow_media_download)
+            .field("allowed_connectors", &self.allowed_connectors)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ApiInvestigationSummary {
     pub investigation_id: String,
@@ -127,10 +152,44 @@ pub struct ApiFindingSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiDeepConnectorDiagnostics {
+    pub status: String,
+    pub api_reachability: String,
+    #[serde(default)]
+    pub last_successful_health_check: Option<String>,
+    #[serde(default)]
+    pub last_collection_attempt: Option<String>,
+    #[serde(default)]
+    pub last_successful_collection: Option<String>,
+    pub request_success_total: u64,
+    pub request_failure_total: u64,
+    pub rate_limit_total: u64,
+    pub timeout_total: u64,
+    pub partial_collection_total: u64,
+    pub capability_availability_note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiDeepConnectorCapabilities {
+    pub connector_id: String,
+    pub connector_name: String,
+    pub provider_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub diagnostics: Option<ApiDeepConnectorDiagnostics>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ApiInvestigationExecution {
+    #[serde(default)]
+    pub capability: Option<String>,
     pub investigation: ApiInvestigationSummary,
     pub connector_reports: Vec<ApiConnectorReportSummary>,
     pub skipped_connectors: Vec<(String, String)>,
+    #[serde(default)]
+    pub partial_collection: bool,
+    #[serde(default)]
+    pub incomplete_reasons: Vec<String>,
     pub findings: Vec<ApiFindingSummary>,
 }
 
@@ -263,6 +322,17 @@ impl AnvikshaApiClient {
             .await
     }
 
+    pub async fn start_deep_investigation(
+        &self,
+        bearer_token: &str,
+        case_id: &CaseId,
+        payload: &StartDeepInvestigationPayload<'_>,
+    ) -> CliResult<ApiReply<ApiInvestigationExecution>> {
+        let path = format!("/api/v1/cases/{}/deep-investigations", case_id.as_str());
+        self.send_json(Method::POST, &path, Some(bearer_token), Some(payload))
+            .await
+    }
+
     pub async fn list_investigations(
         &self,
         bearer_token: &str,
@@ -312,6 +382,19 @@ impl AnvikshaApiClient {
         let path = format!("/api/v1/cases/{}/findings", case_id.as_str());
         self.send_json::<(), Vec<ApiFindingSummary>>(Method::GET, &path, Some(bearer_token), None)
             .await
+    }
+
+    pub async fn list_deep_capabilities(
+        &self,
+        bearer_token: &str,
+    ) -> CliResult<ApiReply<Vec<ApiDeepConnectorCapabilities>>> {
+        self.send_json::<(), Vec<ApiDeepConnectorCapabilities>>(
+            Method::GET,
+            "/api/v1/deep-investigations/capabilities",
+            Some(bearer_token),
+            None,
+        )
+        .await
     }
 
     async fn send_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -481,6 +564,12 @@ fn map_error_status(
             reason: message,
             request_id,
         },
+        StatusCode::NOT_IMPLEMENTED if error_code == "UNSUPPORTED_OPERATION" => {
+            CliError::UnsupportedCapability {
+                scope: "DeepSearch",
+                reason: message,
+            }
+        }
         _ => CliError::ApiRequestFailed {
             status_code: Some(status.as_u16()),
             error_code,

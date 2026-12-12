@@ -1,5 +1,7 @@
 //! Investigation finding aggregate enforcing ANVIKSHA accuracy and provenance invariants.
 
+use serde::{Deserialize, Serialize};
+
 use crate::epistemic::{
     ConfidenceAssessment, ConfidenceLevel, EvidenceClassification, FindingStatus, SeverityLevel,
 };
@@ -9,7 +11,7 @@ use crate::ids::{CaseId, FindingId};
 use crate::time::Timestamp;
 
 /// Canonical category of an investigation finding.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FindingType {
     Profile,
     UsernameMatch,
@@ -42,7 +44,7 @@ impl FindingType {
 }
 
 /// Typed field value avoiding fabricated defaults when an attribute is unavailable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttributeValue {
     Text(String),
     Count(u64),
@@ -55,7 +57,7 @@ pub enum AttributeValue {
 }
 
 /// Key-value attribute attached to an observed or verified finding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingAttribute {
     key: String,
     value: AttributeValue,
@@ -94,7 +96,7 @@ impl FindingAttribute {
 }
 
 /// Epistemically aligned payload carried by a `Finding`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FindingPayload {
     /// Structured data retrieved and verified/observed from source.
     Present {
@@ -113,7 +115,7 @@ pub enum FindingPayload {
 }
 
 /// Validated finding record enforcing provenance, status, confidence, and evidence invariants.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     id: FindingId,
     case_id: CaseId,

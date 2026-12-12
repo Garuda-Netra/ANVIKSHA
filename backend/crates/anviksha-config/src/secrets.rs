@@ -55,6 +55,9 @@ pub struct ConnectorCredentials {
     pub virustotal_api_key: Option<SecretString>,
     pub hibp_api_key: Option<SecretString>,
     pub nvd_api_key: Option<SecretString>,
+    pub mastodon_access_token: Option<SecretString>,
+    pub reddit_client_id: Option<SecretString>,
+    pub reddit_client_secret: Option<SecretString>,
     pub custom: BTreeMap<String, SecretString>,
 }
 
@@ -85,18 +88,33 @@ impl ConnectorCredentials {
         if self.nvd_api_key.is_some() {
             names.push("nvd".to_owned());
         }
+        if self.mastodon_access_token.is_some() {
+            names.push("mastodon".to_owned());
+        }
+        if self.reddit_client_id.is_some() && self.reddit_client_secret.is_some() {
+            names.push("reddit".to_owned());
+        }
         for key in self.custom.keys() {
             names.push(format!("custom:{key}"));
         }
         names
     }
 
-    /// Validates credential pairing invariants (such as Censys ID/Secret pairs).
+    /// Validates credential pairing invariants (such as Censys and Reddit ID/Secret pairs).
     pub fn validate(&self) -> ConfigResult<()> {
         match (&self.censys_api_id, &self.censys_api_secret) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(ConfigError::ValidationFailed {
+                    field: "credentials.censys",
+                    reason: "both ANVIKSHA_CENSYS_API_ID and ANVIKSHA_CENSYS_API_SECRET must be set together",
+                });
+            }
+            _ => {}
+        }
+        match (&self.reddit_client_id, &self.reddit_client_secret) {
             (Some(_), None) | (None, Some(_)) => Err(ConfigError::ValidationFailed {
-                field: "credentials.censys",
-                reason: "both ANVIKSHA_CENSYS_API_ID and ANVIKSHA_CENSYS_API_SECRET must be set together",
+                field: "credentials.reddit",
+                reason: "both ANVIKSHA_REDDIT_CLIENT_ID and ANVIKSHA_REDDIT_CLIENT_SECRET must be set together",
             }),
             _ => Ok(()),
         }

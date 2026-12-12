@@ -1,11 +1,13 @@
 //! Investigator identity, case identity, and investigation lifecycle state machines.
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{CoreError, CoreResult};
 use crate::ids::{CaseId, InvestigationId, InvestigatorId};
 use crate::time::Timestamp;
 
 /// RBAC roles supported for ANVIKSHA investigators.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InvestigatorRole {
     Admin,
     LeadInvestigator,
@@ -26,7 +28,7 @@ impl InvestigatorRole {
 }
 
 /// Validated investigator identity domain entity (contains no credential material).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvestigatorIdentity {
     id: InvestigatorId,
     username: String,
@@ -107,7 +109,7 @@ impl InvestigatorIdentity {
 }
 
 /// Lifecycle states of an investigation case.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CaseStatus {
     Open,
     Active,
@@ -149,7 +151,7 @@ impl CaseStatus {
 }
 
 /// Validated case identity defining an isolation boundary for investigations and evidence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaseIdentity {
     id: CaseId,
     case_code: String,
@@ -237,7 +239,7 @@ impl CaseIdentity {
 }
 
 /// Top-level ANVIKSHA search modes corresponding to CLI Options 1–3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InvestigationMode {
     NormalSearch,
     DeepSearch,
@@ -255,7 +257,7 @@ impl InvestigationMode {
 }
 
 /// Lifecycle statuses for an individual investigation job execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InvestigationStatus {
     Pending,
     Running,
@@ -308,7 +310,7 @@ impl InvestigationStatus {
 }
 
 /// Header identity for a tracked investigation execution run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvestigationIdentity {
     id: InvestigationId,
     case_id: CaseId,

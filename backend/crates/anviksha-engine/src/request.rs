@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anviksha_connectors::SearchInput;
+use anviksha_connectors::{DeepCollectionQuery, SearchInput};
 use anviksha_core::{CaseId, InvestigationId, InvestigationMode, InvestigatorId, SourceId};
 use anviksha_security::RequestOrigin;
 use tokio::sync::watch;
@@ -105,6 +105,36 @@ impl InvestigationRequest {
             if subset.is_empty() {
                 return Err(EngineError::InvalidRequest {
                     field: "scope.allowed_connectors",
+                    reason: "allowed_connectors cannot be empty when explicitly specified",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validated Deep Search capability request submitted to `InvestigationEngine::execute_deep`.
+#[derive(Debug, Clone)]
+pub struct DeepInvestigationRequest {
+    pub investigation_id: InvestigationId,
+    pub case_id: CaseId,
+    pub investigator_id: InvestigatorId,
+    pub query: DeepCollectionQuery,
+    pub allowed_connectors: Option<Vec<SourceId>>,
+    pub allow_private_network_targets: bool,
+    pub limits: CollectionLimits,
+    pub origin: RequestOrigin,
+    pub cancel: Option<watch::Receiver<bool>>,
+}
+
+impl DeepInvestigationRequest {
+    /// Validates limits and connector subset bounds without permitting silent downgrades.
+    pub fn validate(&self) -> EngineResult<()> {
+        self.limits.validate()?;
+        if let Some(ref subset) = self.allowed_connectors {
+            if subset.is_empty() {
+                return Err(EngineError::InvalidRequest {
+                    field: "allowed_connectors",
                     reason: "allowed_connectors cannot be empty when explicitly specified",
                 });
             }

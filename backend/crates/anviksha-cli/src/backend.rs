@@ -3,16 +3,21 @@
 //! Never invents investigation results, never fakes live connections or DB health,
 //! never silently downgrades unsupported Deep/Advanced scopes, and never bypasses RBAC.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::{Arc, Mutex, RwLock};
 
 use anviksha_config::{load_from_process_env, AppConfig};
-use anviksha_connectors::SearchInput;
+use anviksha_connectors::{
+    is_valid_bluesky_search_input, is_valid_mastodon_search_input, is_valid_reddit_search_input,
+    SearchInput,
+};
 use anviksha_core::{CaseId, InvestigationMode, PLATFORM_NAME};
 
 use crate::api_client::{
     AnvikshaApiClient, ApiCaseSummary, ApiConnectorReportSummary, ApiFindingSummary,
-    ApiInvestigationExecution, CreateCasePayload, StartInvestigationPayload,
+    ApiInvestigationExecution, CreateCasePayload, StartDeepInvestigationPayload,
+    StartInvestigationPayload,
 };
 use crate::config::CliApiConfig;
 use crate::error::{CliError, CliResult};
@@ -146,13 +151,13 @@ pub struct BackendCapabilities {
 }
 
 impl BackendCapabilities {
-    /// Capabilities accurately matching `anviksha-api` v1 + implemented connectors (`nvd`, `github`).
+    /// Capabilities matching `anviksha-api` v1 + Bluesky Deep Search + NVD/GitHub/EvidenceImport.
     pub const fn v1_default() -> Self {
         Self {
-            deep_posts_comments: false,
-            deep_engagement: false,
-            deep_media: false,
-            deep_historical: false,
+            deep_posts_comments: true,
+            deep_engagement: true,
+            deep_media: true,
+            deep_historical: true,
             deep_timeline: false,
             adv_correlation: false,
             adv_infrastructure: false,
@@ -166,19 +171,19 @@ impl BackendCapabilities {
         let (supported, reason) = match scope {
             DeepSearchScope::PublicPostsAndComments => (
                 self.deep_posts_comments,
-                "REST API v1 has no dedicated post/comment Deep Search connectors; refusing to downgrade to Normal Search",
+                "Supported for Bluesky handles/URLs, allowlisted Mastodon instances, and OAuth-configured Reddit profiles/subreddits/posts",
             ),
             DeepSearchScope::EngagementInformation => (
                 self.deep_engagement,
-                "REST API v1 does not expose engagement/like timestamp collection; refusing to fabricate or downgrade",
+                "Supported for Bluesky, Mastodon & Reddit public engagement (Mastodon/Reddit omit voter timestamps); view counts unexposed",
             ),
             DeepSearchScope::PublicMediaReferences => (
                 self.deep_media,
-                "REST API v1 does not expose public media extraction connectors; refusing to downgrade",
+                "Supported for Bluesky, Mastodon & Reddit public media URL references only (downloads disabled)",
             ),
             DeepSearchScope::HistoricalActivity => (
                 self.deep_historical,
-                "REST API v1 does not expose archive/historical change diffing; deleted content cannot be recovered without preserved evidence",
+                "Supported via immutable ANVIKSHA snapshots (Bluesky/Mastodon/Reddit/vaulted evidence); uncaptured deletions unavailable",
             ),
             DeepSearchScope::EvidenceBackedTimeline => (
                 self.deep_timeline,
@@ -293,9 +298,9 @@ pub struct SearchExecutionOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectorConfigStatus {
-    pub name: &'static str,
-    pub credential_state: &'static str,
-    pub availability_note: &'static str,
+    pub name: Cow<'static, str>,
+    pub credential_state: Cow<'static, str>,
+    pub availability_note: Cow<'static, str>,
 }
 
 /// Redacted system & configuration inspection report displayed in Option 4 (Settings).
@@ -445,47 +450,87 @@ impl CliBackend for UnconfiguredCliBackend {
                 let creds = &cfg.credentials;
                 let connector_statuses = vec![
                     ConnectorConfigStatus {
-                        name: "github",
-                        credential_state: if creds.github_token.is_some() {
+                        name: Cow::Borrowed("github"),
+                        credential_state: Cow::Borrowed(if creds.github_token.is_some() {
                             "TOKEN CONFIGURED (redacted)"
                         } else {
                             "UNSET (optional; limited rate)"
-                        },
-                        availability_note: "NOT CONNECTED in standalone CLI session",
+                        }),
+                        availability_note: Cow::Borrowed("NOT CONNECTED in standalone CLI session"),
                     },
                     ConnectorConfigStatus {
-                        name: "nvd",
-                        credential_state: if creds.nvd_api_key.is_some() {
+                        name: Cow::Borrowed("nvd"),
+                        credential_state: Cow::Borrowed(if creds.nvd_api_key.is_some() {
                             "API KEY CONFIGURED (redacted)"
                         } else {
                             "UNSET (optional; lower rate limit)"
-                        },
-                        availability_note: "NOT CONNECTED in standalone CLI session",
+                        }),
+                        availability_note: Cow::Borrowed("NOT CONNECTED in standalone CLI session"),
                     },
                     ConnectorConfigStatus {
-                        name: "evidence-import",
-                        credential_state: "NO API KEY REQUIRED",
-                        availability_note: "Requires authenticated case context",
+                        name: Cow::Borrowed("evidence-import"),
+                        credential_state: Cow::Borrowed("NO API KEY REQUIRED"),
+                        availability_note: Cow::Borrowed("Requires authenticated case context"),
                     },
                     ConnectorConfigStatus {
-                        name: "shodan",
-                        credential_state: if creds.shodan_api_key.is_some() {
+                        name: Cow::Borrowed("bluesky-public"),
+                        credential_state: Cow::Borrowed("NO API KEY REQUIRED (public AppView)"),
+                        availability_note: Cow::Borrowed("NOT CONNECTED in standalone CLI session"),
+                    },
+                    ConnectorConfigStatus {
+                        name: Cow::Borrowed("mastodon-public"),
+                        credential_state: Cow::Borrowed(if creds.mastodon_access_token.is_some() {
+                            "ACCESS TOKEN CONFIGURED (redacted)"
+                        } else {
+                            "UNSET (optional; public/unlisted endpoints where enabled)"
+                        }),
+                        availability_note: Cow::Owned(match &cfg.mastodon {
+                            Some(m) => format!(
+                                "NOT CONNECTED in standalone CLI session (instances=[{}])",
+                                m.allowed_instances.join(", ")
+                            ),
+                            None => "No Mastodon instance allowlist configured".to_owned(),
+                        }),
+                    },
+                    ConnectorConfigStatus {
+                        name: Cow::Borrowed("reddit-public"),
+                        credential_state: Cow::Borrowed(
+                            if creds.reddit_client_id.is_some()
+                                && creds.reddit_client_secret.is_some()
+                            {
+                                "OAUTH2 CLIENT CREDENTIALS CONFIGURED (redacted)"
+                            } else {
+                                "API_REQUIRED / UNSET"
+                            },
+                        ),
+                        availability_note: Cow::Owned(match &cfg.reddit {
+                            Some(r) if r.enabled => {
+                                "NOT CONNECTED in standalone CLI session (OAuth2 enabled; requires ANVIKSHA_API_URL)"
+                                    .to_owned()
+                            }
+                            _ => "Disabled (set ANVIKSHA_REDDIT_ENABLED=true with OAuth2 credentials)"
+                                .to_owned(),
+                        }),
+                    },
+                    ConnectorConfigStatus {
+                        name: Cow::Borrowed("shodan"),
+                        credential_state: Cow::Borrowed(if creds.shodan_api_key.is_some() {
                             "API KEY CONFIGURED (redacted)"
                         } else {
                             "API_REQUIRED / UNSET"
-                        },
-                        availability_note: "Provider connector not yet active",
+                        }),
+                        availability_note: Cow::Borrowed("Provider connector not yet active"),
                     },
                     ConnectorConfigStatus {
-                        name: "censys",
-                        credential_state: if creds.censys_api_id.is_some()
-                            && creds.censys_api_secret.is_some()
-                        {
-                            "CREDENTIALS CONFIGURED (redacted)"
-                        } else {
-                            "API_REQUIRED / UNSET"
-                        },
-                        availability_note: "Provider connector not yet active",
+                        name: Cow::Borrowed("censys"),
+                        credential_state: Cow::Borrowed(
+                            if creds.censys_api_id.is_some() && creds.censys_api_secret.is_some() {
+                                "CREDENTIALS CONFIGURED (redacted)"
+                            } else {
+                                "API_REQUIRED / UNSET"
+                            },
+                        ),
+                        availability_note: Cow::Borrowed("Provider connector not yet active"),
                     },
                 ];
 
@@ -909,13 +954,53 @@ impl CliBackend for ApiCliBackend {
             )
         };
 
+        let connector_statuses = if let Ok(bearer) = self.current_valid_bearer() {
+            match self.run_async(self.api.list_deep_capabilities(&bearer)) {
+                Ok(reply) => reply
+                    .data
+                    .into_iter()
+                    .map(|cap| {
+                        let (cred_state, avail_note) = match cap.diagnostics {
+                            Some(diag) => (
+                                format!(
+                                    "status={} | ok={} fail={} 429={} timeout={} partial={}",
+                                    diag.status,
+                                    diag.request_success_total,
+                                    diag.request_failure_total,
+                                    diag.rate_limit_total,
+                                    diag.timeout_total,
+                                    diag.partial_collection_total
+                                ),
+                                format!(
+                                    "{}; {}",
+                                    diag.api_reachability, diag.capability_availability_note
+                                ),
+                            ),
+                            None => (
+                                format!("status={}", cap.status),
+                                format!("{} ({})", cap.connector_name, cap.provider_id),
+                            ),
+                        };
+                        ConnectorConfigStatus {
+                            name: Cow::Owned(cap.connector_id),
+                            credential_state: Cow::Owned(cred_state),
+                            availability_note: Cow::Owned(avail_note),
+                        }
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
         SystemStatusReport {
             app_name: PLATFORM_NAME,
             app_version: env!("CARGO_PKG_VERSION"),
             environment: self.config.environment().as_str().to_owned(),
             config_status: "VALID (REST API client configured)".to_owned(),
             config_redacted_summary: Some(self.config.redacted_summary()),
-            connector_statuses: Vec::new(),
+            connector_statuses,
             api_connection_status: api_status,
             evidence_storage_status:
                 "NOT_EXPOSED (API /api/v1/health does not expose remote vault metrics)".to_owned(),
@@ -1077,18 +1162,52 @@ impl CliBackend for ApiCliBackend {
                 reason: reason.to_owned(),
             });
         }
+        if !is_valid_bluesky_search_input(&req.target.domain_input)
+            && !is_valid_mastodon_search_input(&req.target.domain_input)
+            && !is_valid_reddit_search_input(&req.target.domain_input)
+        {
+            return Err(CliError::UnsupportedCapability {
+                scope: req.scope.label(),
+                reason: "Only validated Bluesky, allowlisted Mastodon, or supported Reddit profile/subreddit/post targets are supported for Deep Search; refusing to downgrade to Normal Search".to_owned(),
+            });
+        }
+        let capability = match req.scope {
+            DeepSearchScope::PublicPostsAndComments => {
+                if matches!(req.target.domain_input, SearchInput::PostUrl(_)) {
+                    "public_comment_collection"
+                } else {
+                    "public_post_discovery"
+                }
+            }
+            DeepSearchScope::EngagementInformation => "public_engagement_collection",
+            DeepSearchScope::PublicMediaReferences => "public_media_references",
+            DeepSearchScope::HistoricalActivity => "historical_snapshots",
+            DeepSearchScope::EvidenceBackedTimeline => {
+                return Err(CliError::UnsupportedCapability {
+                    scope: req.scope.label(),
+                    reason:
+                        "Evidence-backed timeline search is unavailable over API; use case reports"
+                            .to_owned(),
+                });
+            }
+        };
+
         let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
         let inv_id = self.next_investigation_id("deep")?;
         let (input_kind, raw_val) = search_input_wire(&req.target.domain_input)?;
-        let payload = StartInvestigationPayload {
+        let payload = StartDeepInvestigationPayload {
             investigation_id: &inv_id,
-            mode: "deep_search",
+            capability,
             input_kind,
             input_value: &raw_val,
+            allow_media_download: false,
             allowed_connectors: None,
         };
-        let reply = self.run_async(self.api.start_investigation(&bearer, &case_id, &payload))?;
+        let reply = self.run_async(
+            self.api
+                .start_deep_investigation(&bearer, &case_id, &payload),
+        )?;
         Ok(execution_to_outcome(
             InvestigationMode::DeepSearch,
             reply.request_id,
@@ -1162,18 +1281,33 @@ fn execution_to_outcome(
     exec: ApiInvestigationExecution,
 ) -> SearchExecutionOutcome {
     let total_findings = exec.findings.len();
+    let summary = if exec.partial_collection {
+        let detail = if exec.incomplete_reasons.is_empty() {
+            "partial/restricted collection".to_owned()
+        } else {
+            exec.incomplete_reasons.join("; ")
+        };
+        format!(
+            "Dispatched {} connector(s), skipped {} connector(s), recorded {} finding(s) [PARTIAL COLLECTION: {detail}]",
+            exec.connector_reports.len(),
+            exec.skipped_connectors.len(),
+            total_findings
+        )
+    } else {
+        format!(
+            "Dispatched {} connector(s), skipped {} connector(s), recorded {} finding(s)",
+            exec.connector_reports.len(),
+            exec.skipped_connectors.len(),
+            total_findings
+        )
+    };
     SearchExecutionOutcome {
         mode,
         investigation_id: Some(exec.investigation.investigation_id.clone()),
         case_id: Some(exec.investigation.case_id.clone()),
         request_id: Some(request_id),
         status_label: exec.investigation.status.clone(),
-        summary: format!(
-            "Dispatched {} connector(s), skipped {} connector(s), recorded {} finding(s)",
-            exec.connector_reports.len(),
-            exec.skipped_connectors.len(),
-            total_findings
-        ),
+        summary,
         connector_reports: exec.connector_reports,
         skipped_connectors: exec.skipped_connectors,
         findings: exec

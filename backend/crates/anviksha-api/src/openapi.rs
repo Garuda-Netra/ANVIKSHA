@@ -43,9 +43,31 @@ pub fn build_openapi_spec() -> Value {
                     "required": ["investigation_id", "mode", "input_kind", "input_value"],
                     "properties": {
                         "investigation_id": { "type": "string" },
-                        "mode": { "type": "string", "enum": ["normal_search", "deep_search", "advanced_deep_search"] },
+                        "mode": { "type": "string", "enum": ["normal_search", "advanced_deep_search"] },
                         "input_kind": { "type": "string", "enum": ["username", "email", "phone_number", "profile_url", "post_url", "domain", "ip_address", "cve_id"] },
                         "input_value": { "type": "string" },
+                        "allowed_connectors": { "type": ["array", "null"], "items": { "type": "string" } }
+                    }
+                },
+                "StartDeepInvestigationRequest": {
+                    "type": "object",
+                    "required": ["investigation_id", "capability", "input_kind", "input_value"],
+                    "properties": {
+                        "investigation_id": { "type": "string" },
+                        "capability": {
+                            "type": "string",
+                            "enum": [
+                                "public_post_discovery",
+                                "public_comment_collection",
+                                "public_engagement_collection",
+                                "public_media_references",
+                                "historical_snapshots",
+                                "content_revision_comparison"
+                            ]
+                        },
+                        "input_kind": { "type": "string", "enum": ["username", "profile_url", "post_url", "evidence_reference"] },
+                        "input_value": { "type": "string" },
+                        "allow_media_download": { "type": "boolean", "default": false },
                         "allowed_connectors": { "type": ["array", "null"], "items": { "type": "string" } }
                     }
                 },
@@ -100,6 +122,16 @@ pub fn build_openapi_spec() -> Value {
                     "responses": {
                         "200": { "description": "Authenticated investigator session identity" },
                         "401": { "description": "Missing, invalid, expired, or unmapped bearer token" }
+                    }
+                }
+            },
+            "/api/v1/deep-investigations/capabilities": {
+                "get": {
+                    "summary": "List registered Deep Search connectors, explicit capability descriptors, and safe diagnostics",
+                    "security": [{ "bearerAuth": [] }],
+                    "responses": {
+                        "200": { "description": "Deep Search connector capability list" },
+                        "401": { "description": "Unauthenticated" }
                     }
                 }
             },
@@ -165,6 +197,22 @@ pub fn build_openapi_spec() -> Value {
                         "200": { "description": "Case investigations list" },
                         "401": { "description": "Unauthenticated" },
                         "403": { "description": "Unauthorized or cross-case denial" }
+                    }
+                }
+            },
+            "/api/v1/cases/{case_id}/deep-investigations": {
+                "post": {
+                    "summary": "Execute a capability-checked Deep Search investigation (Bluesky public AppView, allowlisted Mastodon federated instances, Reddit OAuth2 public REST API, or vaulted historical snapshots)",
+                    "security": [{ "bearerAuth": [] }],
+                    "x-required-permissions": ["INVESTIGATION_MANAGE (case-scoped)"],
+                    "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StartDeepInvestigationRequest" } } } },
+                    "responses": {
+                        "201": { "description": "Deep investigation completed or completed with restrictions" },
+                        "400": { "description": "Invalid capability, search input, malformed JSON, or policy block" },
+                        "401": { "description": "Unauthenticated" },
+                        "403": { "description": "Unauthorized or cross-case denial" },
+                        "404": { "description": "Target case not found" },
+                        "501": { "description": "Requested Deep Search capability unsupported by registered connectors" }
                     }
                 }
             },

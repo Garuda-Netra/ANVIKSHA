@@ -168,6 +168,204 @@ impl fmt::Debug for ProxyConfig {
     }
 }
 
+/// Explicit validated federated Mastodon instance configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MastodonConfig {
+    pub default_instance: Option<String>,
+    pub allowed_instances: Vec<String>,
+}
+
+impl MastodonConfig {
+    /// Normalizes and validates instance hostnames (`example.social` without scheme, port, or IP literals).
+    pub fn validate(&self) -> ConfigResult<()> {
+        if let Some(ref def) = self.default_instance {
+            validate_mastodon_instance_host(def, "mastodon.default_instance", None)?;
+        }
+        for inst in &self.allowed_instances {
+            validate_mastodon_instance_host(inst, "mastodon.allowed_instances", None)?;
+        }
+        if let Some(ref def) = self.default_instance {
+            if !self
+                .allowed_instances
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(def))
+            {
+                return Err(ConfigError::ValidationFailed {
+                    field: "mastodon.allowed_instances",
+                    reason: "default Mastodon instance must be included in allowed_instances",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_mastodon_instance_host(
+    raw: &str,
+    field: &'static str,
+    env_var: Option<&'static str>,
+) -> ConfigResult<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed.contains(':')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.chars().any(char::is_control)
+        || trimmed.ends_with('.')
+    {
+        return Err(ConfigError::InvalidValue {
+            field,
+            env_var,
+            reason: "Mastodon instance must be a clean DNS hostname without scheme, port, path, or credentials",
+        });
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return Err(ConfigError::InvalidValue {
+            field,
+            env_var,
+            reason: "Mastodon instance hostname cannot be an IP address literal",
+        });
+    }
+    if trimmed == "localhost"
+        || trimmed.ends_with(".localhost")
+        || trimmed.ends_with(".local")
+        || trimmed.ends_with(".internal")
+        || trimmed.ends_with(".arpa")
+    {
+        return Err(ConfigError::InvalidValue {
+            field,
+            env_var,
+            reason: "Mastodon instance cannot target loopback or internal/reserved domain suffixes",
+        });
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 2
+        || !labels.iter().all(|lbl| {
+            !lbl.is_empty()
+                && lbl.len() <= 63
+                && !lbl.starts_with('-')
+                && !lbl.ends_with('-')
+                && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(ConfigError::InvalidValue {
+            field,
+            env_var,
+            reason: "Mastodon instance hostname must contain valid DNS domain labels",
+        });
+    }
+    Ok(trimmed)
+}
+
+/// Explicit validated configuration for the Reddit Data API connector (`reddit-public`).
+///
+/// Reddit requires OAuth2 authentication (`client_credentials` app-only flow) and a
+/// descriptive custom `User-Agent` header on every token and API request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedditConfig {
+    pub enabled: bool,
+    pub user_agent: String,
+    pub redirect_uri: Option<String>,
+}
+
+impl RedditConfig {
+    /// Validates User-Agent formatting and optional OAuth redirect URI safety.
+    pub fn validate(&self, is_prod: bool) -> ConfigResult<()> {
+        let ua = self.user_agent.trim();
+        if self.enabled {
+            if ua.is_empty() {
+                return Err(ConfigError::MissingRequired {
+                    field: "reddit.user_agent",
+                    env_var: "ANVIKSHA_REDDIT_USER_AGENT",
+                    context: "enabled Reddit connector requires a descriptive User-Agent per Reddit API policy",
+                });
+            }
+            if ua.len() < 5
+                || ua.len() > 256
+                || ua.chars().any(char::is_control)
+                || ua.contains('\r')
+                || ua.contains('\n')
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "reddit.user_agent",
+                    env_var: Some("ANVIKSHA_REDDIT_USER_AGENT"),
+                    reason: "Reddit User-Agent must be 5..=256 printable single-line characters",
+                });
+            }
+        } else if !ua.is_empty()
+            && (ua.len() > 256 || ua.chars().any(char::is_control) || ua.contains('\n'))
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "reddit.user_agent",
+                env_var: Some("ANVIKSHA_REDDIT_USER_AGENT"),
+                reason: "Reddit User-Agent must be <= 256 printable single-line characters",
+            });
+        }
+
+        if let Some(ref redir) = self.redirect_uri {
+            validate_reddit_redirect_uri(redir, is_prod)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_reddit_redirect_uri(raw: &str, is_prod: bool) -> ConfigResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('#')
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "reddit.redirect_uri",
+            env_var: Some("ANVIKSHA_REDDIT_REDIRECT_URI"),
+            reason: "Reddit redirect URI cannot be empty, contain whitespace, control chars, or fragments",
+        });
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        if is_prod {
+            return Err(ConfigError::InvalidValue {
+                field: "reddit.redirect_uri",
+                env_var: Some("ANVIKSHA_REDDIT_REDIRECT_URI"),
+                reason: "production Reddit redirect URI must use https://",
+            });
+        }
+        let authority = r.split('/').next().unwrap_or(r);
+        let host = authority.split(':').next().unwrap_or(authority);
+        if !matches!(host, "localhost" | "127.0.0.1") {
+            return Err(ConfigError::InvalidValue {
+                field: "reddit.redirect_uri",
+                env_var: Some("ANVIKSHA_REDDIT_REDIRECT_URI"),
+                reason: "http:// Reddit redirect URI is allowed only on localhost/127.0.0.1 in non-production",
+            });
+        }
+        r
+    } else {
+        return Err(ConfigError::InvalidValue {
+            field: "reddit.redirect_uri",
+            env_var: Some("ANVIKSHA_REDDIT_REDIRECT_URI"),
+            reason: "Reddit redirect URI must use https:// (or http://localhost in development)",
+        });
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ConfigError::InvalidValue {
+            field: "reddit.redirect_uri",
+            env_var: Some("ANVIKSHA_REDDIT_REDIRECT_URI"),
+            reason: "Reddit redirect URI must include a host and must not embed credentials",
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Complete validated runtime configuration for ANVIKSHA.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
@@ -179,6 +377,8 @@ pub struct AppConfig {
     pub proxy: Option<ProxyConfig>,
     pub credentials: ConnectorCredentials,
     pub oidc: Option<OidcConfig>,
+    pub mastodon: Option<MastodonConfig>,
+    pub reddit: Option<RedditConfig>,
 }
 
 impl AppConfig {
@@ -193,6 +393,8 @@ impl AppConfig {
             proxy: None,
             credentials: ConnectorCredentials::default(),
             oidc: None,
+            mastodon: None,
+            reddit: None,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -214,6 +416,28 @@ impl AppConfig {
         self.credentials.validate()?;
         if let Some(ref oidc) = self.oidc {
             oidc.validate(self.app.environment)?;
+        }
+        if let Some(ref mastodon) = self.mastodon {
+            mastodon.validate()?;
+        }
+        if let Some(ref reddit) = self.reddit {
+            reddit.validate(is_prod)?;
+            if reddit.enabled {
+                if self.credentials.reddit_client_id.is_none() {
+                    return Err(ConfigError::MissingRequired {
+                        field: "credentials.reddit_client_id",
+                        env_var: "ANVIKSHA_REDDIT_CLIENT_ID",
+                        context: "enabled Reddit connector requires OAuth client credentials",
+                    });
+                }
+                if self.credentials.reddit_client_secret.is_none() {
+                    return Err(ConfigError::MissingRequired {
+                        field: "credentials.reddit_client_secret",
+                        env_var: "ANVIKSHA_REDDIT_CLIENT_SECRET",
+                        context: "enabled Reddit connector requires OAuth client credentials",
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -238,8 +462,14 @@ impl AppConfig {
             .map(|o| format!("enabled(issuer={})", o.issuer_url()))
             .unwrap_or_else(|| "disabled(fail-closed)".to_owned());
 
+        let reddit_label = match &self.reddit {
+            Some(r) if r.enabled => "enabled",
+            Some(_) => "disabled",
+            None => "unconfigured",
+        };
+
         format!(
-            "app={} env={} server={} db={} ({}) storage={} max_capture={}B log={}/{} proxy={} oidc={} connector_credentials=[{}]",
+            "app={} env={} server={} db={} ({}) storage={} max_capture={}B log={}/{} proxy={} oidc={} reddit={} connector_credentials=[{}]",
             self.app.name,
             self.app.environment,
             self.server.bind_display(),
@@ -251,6 +481,7 @@ impl AppConfig {
             self.logging.format.as_str(),
             proxy_label,
             oidc_label,
+            reddit_label,
             connectors_label
         )
     }

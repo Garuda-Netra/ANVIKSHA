@@ -1,5 +1,7 @@
 //! Source references, evidence references, and collection metadata primitives.
 
+use serde::{Deserialize, Serialize};
+
 use crate::epistemic::{DataOrigin, EvidenceClassification};
 use crate::error::{CoreError, CoreResult};
 use crate::identity::InvestigationMode;
@@ -7,7 +9,7 @@ use crate::ids::{EvidenceId, InvestigationId, InvestigatorId, Sha256Digest, Sour
 use crate::time::{SourceTimestamp, Timestamp};
 
 /// Typed locator identifying where a finding was observed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceLocator {
     Url(String),
     Identifier(String),
@@ -62,7 +64,7 @@ impl SourceLocator {
 }
 
 /// Reference to the originating platform, registry, or authorized archive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceReference {
     source_id: SourceId,
     source_name: String,
@@ -117,7 +119,7 @@ impl SourceReference {
 /// Explicit capture state of an evidence artifact.
 ///
 /// Prevents inventing placeholder digests when no payload could be collected.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EvidenceCaptureState {
     /// Raw evidence payload was captured and hashed.
     Captured {
@@ -130,7 +132,7 @@ pub enum EvidenceCaptureState {
 }
 
 /// Reference linking a finding to its evidentiary record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceReference {
     evidence_id: EvidenceId,
     capture_state: EvidenceCaptureState,
@@ -213,7 +215,7 @@ impl EvidenceReference {
 }
 
 /// Collection provenance metadata attached to a finding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionMetadata {
     collected_at: Timestamp,
     collected_by: InvestigatorId,

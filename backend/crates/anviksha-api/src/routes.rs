@@ -1,5 +1,7 @@
 //! Versioned Axum REST router and endpoint handlers for `anviksha-api`.
 
+use std::collections::BTreeMap;
+
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -8,8 +10,13 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 
-use anviksha_core::{CaseId, CaseIdentity, CaseStatus, InvestigationId, Timestamp};
-use anviksha_engine::{CollectionLimits, InvestigationRequest, InvestigationScope};
+use anviksha_connectors::DeepCollectionQuery;
+use anviksha_core::{
+    CaseId, CaseIdentity, CaseStatus, InvestigationId, InvestigationMode, Timestamp,
+};
+use anviksha_engine::{
+    CollectionLimits, DeepInvestigationRequest, InvestigationRequest, InvestigationScope,
+};
 use anviksha_reports::{
     ReportBuildRequest, ReportBuilder, ReportExporter, ReportFormat, ReportId, ReportStatus,
 };
@@ -19,10 +26,11 @@ use anviksha_storage::{
 };
 
 use crate::dto::{
-    CaseResponseDto, CreateCaseRequestDto, FindingResponseDto, GenerateReportRequestDto,
-    GeneratedReportResponseDto, HealthResponseDto, InvestigationDetailResponseDto,
-    InvestigationExecutionResponseDto, InvestigationResponseDto, SessionIdentityResponseDto,
-    StartInvestigationRequestDto,
+    CaseResponseDto, CreateCaseRequestDto, DeepCapabilityItemDto, DeepConnectorCapabilitiesDto,
+    DeepConnectorDiagnosticsDto, DeepInvestigationExecutionResponseDto, FindingResponseDto,
+    GenerateReportRequestDto, GeneratedReportResponseDto, HealthResponseDto,
+    InvestigationDetailResponseDto, InvestigationExecutionResponseDto, InvestigationResponseDto,
+    SessionIdentityResponseDto, StartDeepInvestigationRequestDto, StartInvestigationRequestDto,
 };
 use crate::error::{error_envelope, ok_envelope, ApiError, RequestId};
 use crate::openapi::build_openapi_spec;
@@ -42,6 +50,10 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/api/v1/openapi.json", get(openapi_handler))
         .route("/api/v1/auth/session", get(auth_session_handler))
         .route(
+            "/api/v1/deep-investigations/capabilities",
+            get(list_deep_capabilities_handler),
+        )
+        .route(
             "/api/v1/cases",
             post(create_case_handler).get(list_cases_handler),
         )
@@ -49,6 +61,10 @@ pub fn build_router(state: ApiState) -> Router {
         .route(
             "/api/v1/cases/{case_id}/investigations",
             post(start_investigation_handler).get(list_investigations_handler),
+        )
+        .route(
+            "/api/v1/cases/{case_id}/deep-investigations",
+            post(start_deep_investigation_handler),
         )
         .route(
             "/api/v1/cases/{case_id}/investigations/{investigation_id}",
@@ -138,6 +154,51 @@ async fn auth_session_handler(
         ),
         Err(err) => err.into_response_with_id(&req_id),
     }
+}
+
+async fn list_deep_capabilities_handler(
+    State(state): State<ApiState>,
+    Extension(req_id): Extension<RequestId>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = state.auth.authenticate(&headers).await {
+        return err.into_response_with_id(&req_id);
+    }
+    let diag_map: BTreeMap<String, _> = state
+        .engine
+        .connector_diagnostics_listing()
+        .into_iter()
+        .map(|d| (d.connector_id.as_str().to_owned(), d))
+        .collect();
+    let list: Vec<DeepConnectorCapabilitiesDto> = state
+        .engine
+        .deep_capabilities_listing()
+        .into_iter()
+        .map(|entry| {
+            let diagnostics = diag_map
+                .get(entry.metadata.id.as_str())
+                .map(DeepConnectorDiagnosticsDto::from);
+            DeepConnectorCapabilitiesDto {
+                connector_id: entry.metadata.id.as_str().to_owned(),
+                connector_name: entry.metadata.name,
+                provider_id: entry.metadata.provider_id,
+                status: entry.status.as_str(),
+                capabilities: entry
+                    .deep_capabilities
+                    .into_iter()
+                    .map(|c| DeepCapabilityItemDto {
+                        capability: c.capability.as_str(),
+                        supported: c.supported,
+                        media_download_permitted: c.media_download_permitted,
+                        description: c.description,
+                        limitation_note: c.limitation_note,
+                    })
+                    .collect(),
+                diagnostics,
+            }
+        })
+        .collect();
+    ok_envelope(StatusCode::OK, &req_id, list)
 }
 
 async fn unsupported_route_handler(Extension(req_id): Extension<RequestId>) -> Response {
@@ -286,6 +347,12 @@ async fn start_investigation_inner(
     let Json(req) = payload.map_err(ApiError::from)?;
     let investigation_id = InvestigationId::new(&req.investigation_id)?;
     let mode = req.parse_mode()?;
+    if mode == InvestigationMode::DeepSearch {
+        return Err(ApiError::BadRequest {
+            code: "DEEP_SEARCH_ROUTE_REQUIRED",
+            message: "Deep Search investigations must use POST /api/v1/cases/{case_id}/deep-investigations with an explicit capability".to_owned(),
+        });
+    }
     let input = req.parse_search_input()?;
     let allowed_connectors = req.parse_allowed_connectors()?;
 
@@ -313,6 +380,70 @@ async fn start_investigation_inner(
         .execute(Some(&ctx), &mut ledger, engine_req)
         .await?;
     Ok(InvestigationExecutionResponseDto::from(&outcome))
+}
+
+async fn start_deep_investigation_handler(
+    State(state): State<ApiState>,
+    Extension(req_id): Extension<RequestId>,
+    headers: HeaderMap,
+    Path(raw_case_id): Path<String>,
+    payload: Result<Json<StartDeepInvestigationRequestDto>, JsonRejection>,
+) -> Response {
+    match start_deep_investigation_inner(&state, &headers, &raw_case_id, payload).await {
+        Ok(dto) => ok_envelope(StatusCode::CREATED, &req_id, dto),
+        Err(err) => err.into_response_with_id(&req_id),
+    }
+}
+
+async fn start_deep_investigation_inner(
+    state: &ApiState,
+    headers: &HeaderMap,
+    raw_case_id: &str,
+    payload: Result<Json<StartDeepInvestigationRequestDto>, JsonRejection>,
+) -> Result<DeepInvestigationExecutionResponseDto, ApiError> {
+    let ctx = state.auth.authenticate(headers).await?;
+    let case_id = CaseId::new(raw_case_id)?;
+
+    state.policy.enforce(
+        Some(&ctx),
+        &AuthorizationRequest::for_case(Permission::InvestigationManage, case_id.clone()),
+    )?;
+
+    let Json(req) = payload.map_err(ApiError::from)?;
+    let investigation_id = InvestigationId::new(&req.investigation_id)?;
+    let capability = req.parse_capability()?;
+    let target = req.parse_search_input(&case_id)?;
+    let allowed_connectors = req.parse_allowed_connectors()?;
+    req.validate_snapshots_for_case(&case_id)?;
+
+    let _ = CaseRepository::get_by_id(&state.pool, &case_id).await?;
+
+    let deep_req = DeepInvestigationRequest {
+        investigation_id,
+        case_id,
+        investigator_id: ctx.actor().id().clone(),
+        query: DeepCollectionQuery {
+            capability,
+            target,
+            allow_media_download: req.allow_media_download,
+            prior_snapshot: req.prior_snapshot,
+            comparison_snapshot: req.comparison_snapshot,
+        },
+        allowed_connectors,
+        allow_private_network_targets: false,
+        limits: CollectionLimits::default(),
+        origin: anviksha_security::RequestOrigin::Api,
+        cancel: None,
+    };
+
+    let mut ledger = state.custody_ledger.lock().await;
+    let outcome = state
+        .engine
+        .execute_deep(Some(&ctx), &mut ledger, deep_req)
+        .await?;
+    Ok(DeepInvestigationExecutionResponseDto::from_outcome(
+        capability, &outcome,
+    ))
 }
 
 async fn list_investigations_handler(

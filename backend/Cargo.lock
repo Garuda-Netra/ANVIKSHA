@@ -127,6 +127,7 @@ dependencies = [
  "anviksha-security",
  "anviksha-storage",
  "async-trait",
+ "base64 0.22.1",
  "reqwest",
  "rustls",
  "serde",
@@ -137,6 +138,10 @@ dependencies = [
 [[package]]
 name = "anviksha-core"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "anviksha-engine"

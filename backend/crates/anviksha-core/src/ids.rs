@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Deserializer, Serialize};
+
 use crate::error::{CoreError, CoreResult};
 
 const MAX_ID_LEN: usize = 128;
@@ -41,8 +43,18 @@ fn validate_identifier_str(raw: &str, kind: &'static str) -> CoreResult<String> 
 macro_rules! define_typed_id {
     ($(#[$meta:meta])* $name:ident, $kind:expr) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
         pub struct $name(String);
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let raw = String::deserialize(deserializer)?;
+                Self::new(raw).map_err(serde::de::Error::custom)
+            }
+        }
 
         impl $name {
             /// Parses and validates a typed identifier.
@@ -101,8 +113,18 @@ define_typed_id!(
 );
 
 /// Validated lowercase 64-character hexadecimal SHA-256 digest.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Sha256Digest(String);
+
+impl<'de> Deserialize<'de> for Sha256Digest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl Sha256Digest {
     /// Parses and normalizes a 64-character hexadecimal SHA-256 digest.

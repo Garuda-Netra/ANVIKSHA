@@ -82,3 +82,20 @@ pub struct HealthCheckResult {
     pub detail: String,
     pub checked_at: Timestamp,
 }
+
+/// Safe, secret-free operational diagnostics distinguishing reachability from capability support.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorDiagnostics {
+    pub connector_id: SourceId,
+    pub status: ConnectorStatus,
+    pub api_reachability: &'static str,
+    pub last_successful_health_check: Option<Timestamp>,
+    pub last_collection_attempt: Option<Timestamp>,
+    pub last_successful_collection: Option<Timestamp>,
+    pub request_success_total: u64,
+    pub request_failure_total: u64,
+    pub rate_limit_total: u64,
+    pub timeout_total: u64,
+    pub partial_collection_total: u64,
+    pub capability_availability_note: &'static str,
+}

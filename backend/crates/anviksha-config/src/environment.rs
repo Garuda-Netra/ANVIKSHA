@@ -6,7 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::app::{AppConfig, AppEnvironment, AppMetadata, ProxyConfig};
+use crate::app::{
+    validate_mastodon_instance_host, validate_reddit_redirect_uri, AppConfig, AppEnvironment,
+    AppMetadata, MastodonConfig, ProxyConfig, RedditConfig,
+};
 use crate::database::DatabaseConfig;
 use crate::error::{ConfigError, ConfigResult};
 use crate::logging::{LogFormat, LogLevel, LoggingConfig};
@@ -38,6 +41,14 @@ pub const ENV_CENSYS_API_SECRET: &str = "ANVIKSHA_CENSYS_API_SECRET";
 pub const ENV_VIRUSTOTAL_API_KEY: &str = "ANVIKSHA_VIRUSTOTAL_API_KEY";
 pub const ENV_HIBP_API_KEY: &str = "ANVIKSHA_HIBP_API_KEY";
 pub const ENV_NVD_API_KEY: &str = "ANVIKSHA_NVD_API_KEY";
+pub const ENV_MASTODON_INSTANCE: &str = "ANVIKSHA_MASTODON_INSTANCE";
+pub const ENV_MASTODON_ALLOWED_INSTANCES: &str = "ANVIKSHA_MASTODON_ALLOWED_INSTANCES";
+pub const ENV_MASTODON_ACCESS_TOKEN: &str = "ANVIKSHA_MASTODON_ACCESS_TOKEN";
+pub const ENV_REDDIT_ENABLED: &str = "ANVIKSHA_REDDIT_ENABLED";
+pub const ENV_REDDIT_CLIENT_ID: &str = "ANVIKSHA_REDDIT_CLIENT_ID";
+pub const ENV_REDDIT_CLIENT_SECRET: &str = "ANVIKSHA_REDDIT_CLIENT_SECRET";
+pub const ENV_REDDIT_USER_AGENT: &str = "ANVIKSHA_REDDIT_USER_AGENT";
+pub const ENV_REDDIT_REDIRECT_URI: &str = "ANVIKSHA_REDDIT_REDIRECT_URI";
 
 pub const ENV_OIDC_ISSUER_URL: &str = "ANVIKSHA_OIDC_ISSUER_URL";
 pub const ENV_OIDC_AUDIENCE: &str = "ANVIKSHA_OIDC_AUDIENCE";
@@ -157,10 +168,15 @@ fn parse_map(vars: &BTreeMap<String, String>) -> ConfigResult<AppConfig> {
         virustotal_api_key: parse_optional_secret(vars, ENV_VIRUSTOTAL_API_KEY)?,
         hibp_api_key: parse_optional_secret(vars, ENV_HIBP_API_KEY)?,
         nvd_api_key: parse_optional_secret(vars, ENV_NVD_API_KEY)?,
+        mastodon_access_token: parse_optional_secret(vars, ENV_MASTODON_ACCESS_TOKEN)?,
+        reddit_client_id: parse_optional_secret(vars, ENV_REDDIT_CLIENT_ID)?,
+        reddit_client_secret: parse_optional_secret(vars, ENV_REDDIT_CLIENT_SECRET)?,
         custom: BTreeMap::new(),
     };
 
     let oidc = parse_optional_oidc(vars, environment)?;
+    let mastodon = parse_optional_mastodon(vars)?;
+    let reddit = parse_optional_reddit(vars, environment, &credentials)?;
 
     let config = AppConfig {
         app: AppMetadata::new(environment),
@@ -174,6 +190,8 @@ fn parse_map(vars: &BTreeMap<String, String>) -> ConfigResult<AppConfig> {
         proxy,
         credentials,
         oidc,
+        mastodon,
+        reddit,
     };
     config.validate()?;
     Ok(config)
@@ -336,4 +354,98 @@ fn parse_optional_oidc(
         env,
     )
     .map(Some)
+}
+
+fn parse_optional_mastodon(
+    vars: &BTreeMap<String, String>,
+) -> ConfigResult<Option<MastodonConfig>> {
+    let default_inst = match non_empty_var(vars, ENV_MASTODON_INSTANCE) {
+        Some(raw) => Some(validate_mastodon_instance_host(
+            raw,
+            "mastodon.default_instance",
+            Some(ENV_MASTODON_INSTANCE),
+        )?),
+        None => None,
+    };
+    let mut allowed: Vec<String> = match non_empty_var(vars, ENV_MASTODON_ALLOWED_INSTANCES) {
+        Some(raw) => {
+            let mut list = Vec::new();
+            for part in raw.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let clean = validate_mastodon_instance_host(
+                    p,
+                    "mastodon.allowed_instances",
+                    Some(ENV_MASTODON_ALLOWED_INSTANCES),
+                )?;
+                if !list.contains(&clean) {
+                    list.push(clean);
+                }
+            }
+            list
+        }
+        None => Vec::new(),
+    };
+
+    if default_inst.is_none() && allowed.is_empty() {
+        return Ok(None);
+    }
+    if let Some(ref def) = default_inst {
+        if !allowed.contains(def) {
+            allowed.push(def.clone());
+        }
+    }
+    Ok(Some(MastodonConfig {
+        default_instance: default_inst,
+        allowed_instances: allowed,
+    }))
+}
+
+fn parse_optional_reddit(
+    vars: &BTreeMap<String, String>,
+    env: AppEnvironment,
+    creds: &ConnectorCredentials,
+) -> ConfigResult<Option<RedditConfig>> {
+    let raw_enabled = non_empty_var(vars, ENV_REDDIT_ENABLED);
+    let raw_ua = non_empty_var(vars, ENV_REDDIT_USER_AGENT);
+    let raw_redir = non_empty_var(vars, ENV_REDDIT_REDIRECT_URI);
+
+    if raw_enabled.is_none()
+        && raw_ua.is_none()
+        && raw_redir.is_none()
+        && creds.reddit_client_id.is_none()
+        && creds.reddit_client_secret.is_none()
+    {
+        return Ok(None);
+    }
+
+    let enabled = match raw_enabled {
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => true,
+            "false" | "0" | "no" => false,
+            _ => {
+                return Err(ConfigError::InvalidValue {
+                    field: "reddit.enabled",
+                    env_var: Some(ENV_REDDIT_ENABLED),
+                    reason: "must be true or false",
+                });
+            }
+        },
+        None => false,
+    };
+
+    let redirect_uri = match raw_redir {
+        Some(r) => Some(validate_reddit_redirect_uri(r, env.is_production())?),
+        None => None,
+    };
+
+    let cfg = RedditConfig {
+        enabled,
+        user_agent: raw_ua.unwrap_or("").to_owned(),
+        redirect_uri,
+    };
+    cfg.validate(env.is_production())?;
+    Ok(Some(cfg))
 }

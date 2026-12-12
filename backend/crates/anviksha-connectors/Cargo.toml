@@ -11,6 +11,7 @@ anviksha-security.workspace = true
 anviksha-storage.workspace = true
 anviksha-evidence.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true

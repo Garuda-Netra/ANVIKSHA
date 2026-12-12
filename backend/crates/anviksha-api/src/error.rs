@@ -257,6 +257,10 @@ impl From<EngineError> for ApiError {
                 message: format!("target blocked by outbound security policy: {reason}"),
             },
             EngineError::NotFound { entity } => Self::NotFound { resource: entity },
+            EngineError::UnsupportedCapability { .. } => Self::UnsupportedOperation {
+                message:
+                    "requested Deep Search capability is not supported by active backend connectors",
+            },
             EngineError::StorageFailed(st) => st.into(),
             EngineError::DomainViolation(c) => c.into(),
             EngineError::Cancelled

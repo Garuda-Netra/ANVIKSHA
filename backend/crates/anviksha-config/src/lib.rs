@@ -21,16 +21,18 @@ pub mod secrets;
 pub mod server;
 pub mod storage;
 
-pub use app::{AppConfig, AppEnvironment, AppMetadata, ProxyConfig};
+pub use app::{AppConfig, AppEnvironment, AppMetadata, MastodonConfig, ProxyConfig, RedditConfig};
 pub use database::{DatabaseBackend, DatabaseConfig, DEFAULT_DEV_DATABASE_URL};
 pub use environment::{
     load_from_pairs, load_from_process_env, ENV_APP_ENV, ENV_CENSYS_API_ID, ENV_CENSYS_API_SECRET,
     ENV_DATABASE_URL, ENV_EVIDENCE_MAX_CAPTURE_BYTES, ENV_EVIDENCE_STORAGE_PATH, ENV_GITHUB_TOKEN,
-    ENV_HIBP_API_KEY, ENV_LOG_FORMAT, ENV_LOG_LEVEL, ENV_NVD_API_KEY, ENV_OIDC_ALLOWED_ALGS,
+    ENV_HIBP_API_KEY, ENV_LOG_FORMAT, ENV_LOG_LEVEL, ENV_MASTODON_ACCESS_TOKEN,
+    ENV_MASTODON_ALLOWED_INSTANCES, ENV_MASTODON_INSTANCE, ENV_NVD_API_KEY, ENV_OIDC_ALLOWED_ALGS,
     ENV_OIDC_AUDIENCE, ENV_OIDC_CLOCK_SKEW_SECS, ENV_OIDC_DISCOVERY_URL, ENV_OIDC_ISSUER_URL,
     ENV_OIDC_JWKS_CACHE_TTL_SECS, ENV_OIDC_JWKS_MAX_KEYS, ENV_OIDC_JWKS_MIN_REFRESH_SECS,
-    ENV_OIDC_JWKS_URL, ENV_PREFIX, ENV_PROXY_URL, ENV_SERVER_HOST, ENV_SERVER_PORT,
-    ENV_SHODAN_API_KEY, ENV_VIRUSTOTAL_API_KEY, ENV_YOUTUBE_API_KEY,
+    ENV_OIDC_JWKS_URL, ENV_PREFIX, ENV_PROXY_URL, ENV_REDDIT_CLIENT_ID, ENV_REDDIT_CLIENT_SECRET,
+    ENV_REDDIT_ENABLED, ENV_REDDIT_REDIRECT_URI, ENV_REDDIT_USER_AGENT, ENV_SERVER_HOST,
+    ENV_SERVER_PORT, ENV_SHODAN_API_KEY, ENV_VIRUSTOTAL_API_KEY, ENV_YOUTUBE_API_KEY,
 };
 pub use error::{ConfigError, ConfigResult};
 pub use logging::{LogFormat, LogLevel, LoggingConfig};
@@ -451,5 +453,130 @@ mod tests {
             oidc.allowed_algorithms(),
             &[OidcSigningAlgorithm::Rs256, OidcSigningAlgorithm::EdDsa]
         );
+    }
+
+    #[test]
+    fn mastodon_instance_allowlist_and_token_redaction() {
+        let valid = load_from_pairs(kv(&[
+            ("ANVIKSHA_MASTODON_INSTANCE", "Mastodon.Social"),
+            (
+                "ANVIKSHA_MASTODON_ALLOWED_INSTANCES",
+                "fosstodon.org, infosec.exchange",
+            ),
+            ("ANVIKSHA_MASTODON_ACCESS_TOKEN", "masto-secret-tok-999"),
+        ]))
+        .expect("valid mastodon config");
+        let m = valid.mastodon.as_ref().expect("mastodon cfg");
+        assert_eq!(m.default_instance.as_deref(), Some("mastodon.social"));
+        assert_eq!(
+            m.allowed_instances,
+            vec!["fosstodon.org", "infosec.exchange", "mastodon.social"]
+        );
+        let summary = valid.redacted_summary();
+        assert!(summary.contains("mastodon"));
+        assert!(!summary.contains("masto-secret-tok-999"));
+        assert!(!format!("{valid:?}").contains("masto-secret-tok-999"));
+
+        // Rejects scheme, IP literals, ports, and localhost/internal suffixes.
+        for bad in [
+            "https://mastodon.social",
+            "127.0.0.1",
+            "mastodon.social:8443",
+            "localhost",
+            "masto.internal",
+        ] {
+            assert!(load_from_pairs(kv(&[("ANVIKSHA_MASTODON_ALLOWED_INSTANCES", bad)])).is_err());
+        }
+    }
+
+    #[test]
+    fn reddit_oauth_config_validation_and_secret_redaction() {
+        let valid = load_from_pairs(kv(&[
+            ("ANVIKSHA_REDDIT_ENABLED", "true"),
+            ("ANVIKSHA_REDDIT_CLIENT_ID", "red-client-id-123"),
+            ("ANVIKSHA_REDDIT_CLIENT_SECRET", "red-super-secret-456"),
+            (
+                "ANVIKSHA_REDDIT_USER_AGENT",
+                "linux:anviksha-osint:0.1 (by /u/anviksha_test)",
+            ),
+            (
+                "ANVIKSHA_REDDIT_REDIRECT_URI",
+                "https://anviksha.example.org/callback",
+            ),
+        ]))
+        .expect("valid reddit config");
+
+        let r = valid.reddit.as_ref().expect("reddit cfg");
+        assert!(r.enabled);
+        assert_eq!(
+            r.user_agent,
+            "linux:anviksha-osint:0.1 (by /u/anviksha_test)"
+        );
+        assert_eq!(
+            r.redirect_uri.as_deref(),
+            Some("https://anviksha.example.org/callback")
+        );
+
+        let summary = valid.redacted_summary();
+        let dbg = format!("{valid:?}");
+        assert!(summary.contains("reddit=enabled"));
+        assert!(summary.contains("reddit"));
+        assert!(!summary.contains("red-client-id-123"));
+        assert!(!summary.contains("red-super-secret-456"));
+        assert!(!dbg.contains("red-client-id-123"));
+        assert!(!dbg.contains("red-super-secret-456"));
+
+        // Fail closed when enabled without credentials or User-Agent.
+        assert!(matches!(
+            load_from_pairs(kv(&[
+                ("ANVIKSHA_REDDIT_ENABLED", "true"),
+                ("ANVIKSHA_REDDIT_USER_AGENT", "linux:test:1 (by /u/a)"),
+            ])),
+            Err(ConfigError::MissingRequired {
+                field: "credentials.reddit_client_id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            load_from_pairs(kv(&[
+                ("ANVIKSHA_REDDIT_ENABLED", "true"),
+                ("ANVIKSHA_REDDIT_CLIENT_ID", "id-only"),
+                ("ANVIKSHA_REDDIT_CLIENT_SECRET", "sec-only"),
+            ])),
+            Err(ConfigError::MissingRequired {
+                field: "reddit.user_agent",
+                ..
+            })
+        ));
+
+        // Paired credential invariant rejects client_id without client_secret.
+        assert!(matches!(
+            load_from_pairs(kv(&[("ANVIKSHA_REDDIT_CLIENT_ID", "id-only")])),
+            Err(ConfigError::ValidationFailed {
+                field: "credentials.reddit",
+                ..
+            })
+        ));
+
+        // Production rejects non-HTTPS redirect URI.
+        assert!(matches!(
+            load_from_pairs(kv(&[
+                ("ANVIKSHA_ENV", "production"),
+                (
+                    "ANVIKSHA_DATABASE_URL",
+                    "postgres://user:pw@db.internal:5432/db"
+                ),
+                ("ANVIKSHA_EVIDENCE_STORAGE_PATH", "/var/lib/anviksha/vault"),
+                ("ANVIKSHA_REDDIT_ENABLED", "false"),
+                (
+                    "ANVIKSHA_REDDIT_REDIRECT_URI",
+                    "http://localhost:8080/reddit/cb"
+                ),
+            ])),
+            Err(ConfigError::InvalidValue {
+                field: "reddit.redirect_uri",
+                ..
+            })
+        ));
     }
 }

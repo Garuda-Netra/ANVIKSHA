@@ -30,6 +30,10 @@ pub enum EngineError {
     NotFound {
         entity: &'static str,
     },
+    UnsupportedCapability {
+        capability: &'static str,
+        reason: String,
+    },
 }
 
 impl fmt::Display for EngineError {
@@ -50,6 +54,12 @@ impl fmt::Display for EngineError {
             Self::EvidenceFailed(err) => write!(f, "evidence operation failed: {err}"),
             Self::ConnectorFailed(err) => write!(f, "connector error: {err}"),
             Self::NotFound { entity } => write!(f, "requested {entity} was not found"),
+            Self::UnsupportedCapability { capability, reason } => {
+                write!(
+                    f,
+                    "unsupported Deep Search capability `{capability}`: {reason}"
+                )
+            }
         }
     }
 }

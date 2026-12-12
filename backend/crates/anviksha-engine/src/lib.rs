@@ -28,8 +28,8 @@ pub use engine::{
 };
 pub use error::{EngineError, EngineResult};
 pub use request::{
-    CollectionLimits, InvestigationRequest, InvestigationScope, MAX_BOUNDED_CONCURRENCY,
-    MAX_BOUNDED_CONNECTORS,
+    CollectionLimits, DeepInvestigationRequest, InvestigationRequest, InvestigationScope,
+    MAX_BOUNDED_CONCURRENCY, MAX_BOUNDED_CONNECTORS,
 };
 pub use ssrf::{
     is_non_public_ip, validate_search_input_network_policy, validate_url_target,
@@ -1093,5 +1093,1145 @@ mod tests {
             .execute(Some(&ctx), &mut ledger, allowed_req)
             .await
             .is_ok());
+    }
+
+    struct SyntheticMockDeepConnector {
+        meta: ConnectorMetadata,
+        caps: Vec<anviksha_connectors::DeepSearchCapabilityDescriptor>,
+        origin: DataOrigin,
+    }
+
+    #[async_trait]
+    impl Connector for SyntheticMockDeepConnector {
+        fn metadata(&self) -> &ConnectorMetadata {
+            &self.meta
+        }
+
+        fn status(&self) -> ConnectorStatus {
+            ConnectorStatus::Limited
+        }
+
+        fn validate_config(&self) -> anviksha_connectors::ConnectorResult<()> {
+            Ok(())
+        }
+
+        async fn health_check(
+            &self,
+        ) -> anviksha_connectors::ConnectorResult<anviksha_connectors::HealthCheckResult> {
+            Ok(anviksha_connectors::HealthCheckResult {
+                connector_id: self.meta.id.clone(),
+                status: ConnectorStatus::Limited,
+                detail: "synthetic deep mock".to_owned(),
+                checked_at: ts("2026-12-12T10:00:00Z"),
+            })
+        }
+
+        async fn search(
+            &self,
+            _ctx: &ConnectorExecutionContext,
+            _input: &SearchInput,
+        ) -> anviksha_connectors::ConnectorResult<ConnectorSearchOutcome> {
+            unreachable!("normal search not called in deep mock")
+        }
+    }
+
+    #[async_trait]
+    impl anviksha_connectors::DeepSearchConnector for SyntheticMockDeepConnector {
+        fn deep_capabilities(&self) -> &[anviksha_connectors::DeepSearchCapabilityDescriptor] {
+            &self.caps
+        }
+
+        async fn collect_deep(
+            &self,
+            ctx: &ConnectorExecutionContext,
+            query: &anviksha_connectors::DeepCollectionQuery,
+        ) -> anviksha_connectors::ConnectorResult<anviksha_connectors::DeepSearchOutcome> {
+            anviksha_connectors::validate_deep_connector_query(self, query)?;
+
+            let source = SourceReference::new(
+                self.meta.id.clone(),
+                self.meta.name,
+                SourceLocator::url("https://synthetic.example.test/u/target/post/1").expect("u"),
+                self.origin,
+            )
+            .expect("src");
+            let ev_ref = anviksha_core::EvidenceReference::captured(
+                anviksha_core::EvidenceId::new("ev-synth-deep-1").expect("ev"),
+                anviksha_core::Sha256Digest::parse(
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                )
+                .expect("sha"),
+                128,
+                Some("application/json"),
+                None,
+            )
+            .expect("ev ref");
+            let conf =
+                ConfidenceAssessment::new(ConfidenceLevel::Medium, "Synthetic deep post fixture")
+                    .expect("conf");
+            let pub_ts =
+                SourceTimestamp::available(ts("2026-12-10T09:00:00Z"), TimezoneInfo::Utc, None)
+                    .expect("ts");
+
+            let post = anviksha_core::PublicPost {
+                case_id: ctx.case_id.clone(),
+                post_id: "post-synth-1".to_owned(),
+                platform: "synthetic-social".to_owned(),
+                post_url: Some(source.locator().clone()),
+                author: anviksha_core::PlatformAccountRef::try_new(
+                    "synthetic-social",
+                    None,
+                    Some("synth_user"),
+                    None,
+                )
+                .expect("author"),
+                content_text: Some("Synthetic public post content".to_owned()),
+                published_at: pub_ts.clone(),
+                collected_at: ctx.collected_at,
+                engagement: None,
+                media_references: Vec::new(),
+                source: source.clone(),
+                evidence: ev_ref.clone(),
+                confidence: conf.clone(),
+                status: FindingStatus::Observed,
+                historical_state: Some(
+                    anviksha_core::HistoricalIntegrityState::LastSuccessfullyObserved {
+                        last_observed_at: ctx.collected_at,
+                    },
+                ),
+            };
+
+            let snap = anviksha_core::CollectionSnapshot {
+                snapshot_id: "snap-synth-1".to_owned(),
+                case_id: ctx.case_id.clone(),
+                investigation_id: anviksha_core::InvestigationId::new("inv-deep-eng-1")
+                    .expect("inv"),
+                collected_at: ctx.collected_at,
+                collector_source: source.clone(),
+                target_locator: source.locator().clone(),
+                status: FindingStatus::Observed,
+                confidence: conf.clone(),
+                evidence: ev_ref,
+                posts: vec![post],
+                comments: Vec::new(),
+                revisions: Vec::new(),
+                media_references: Vec::new(),
+                historical_records: Vec::new(),
+                completeness: None,
+            };
+
+            let norm = NormalizedResult {
+                connector_id: self.meta.id.clone(),
+                finding_type: FindingType::Post,
+                status: FindingStatus::Observed,
+                confidence: conf,
+                severity: SeverityLevel::Informational,
+                source,
+                collected_at: ctx.collected_at,
+                source_timestamp: pub_ts,
+                evidence_id: None,
+                evidence_sha256: None,
+                payload: NormalizedPayload::DeepSnapshot(snap.clone()),
+            };
+
+            Ok(anviksha_connectors::DeepSearchOutcome {
+                connector_id: self.meta.id.clone(),
+                connector_status: ConnectorStatus::Limited,
+                capability: query.capability,
+                status: FindingStatus::Observed,
+                snapshot: Some(snap),
+                profile_activity: None,
+                historical_activity: None,
+                normalized_results: vec![norm],
+                notes: vec!["Synthetic deep snapshot fixture".to_owned()],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_execute_deep_enforces_capabilities_rbac_evidence_vault_and_origins() {
+        let (_env, pool, vault, analyst, case_a) = setup_db_and_vault("deep_eng").await;
+        let case_b = CaseIdentity::new(
+            CaseId::new("case-b-deep").expect("cb"),
+            "CASE-BD",
+            "Unauthorized Deep Case",
+            analyst.id().clone(),
+            CaseStatus::Open,
+            ts("2026-12-12T08:00:00Z"),
+        )
+        .expect("cb");
+        CaseRepository::create(&pool, &case_b)
+            .await
+            .expect("ins cb");
+
+        let auditor = InvestigatorIdentity::new(
+            InvestigatorId::new("inv-aud-deep").expect("aud id"),
+            "auditor_deep",
+            None,
+            InvestigatorRole::Auditor,
+            true,
+        )
+        .expect("aud");
+        InvestigatorRepository::create(&pool, &auditor, ts("2026-12-12T08:00:00Z"))
+            .await
+            .expect("ins aud");
+
+        let deep_conn = Arc::new(SyntheticMockDeepConnector {
+            meta: ConnectorMetadata {
+                id: SourceId::new("synthetic-deep-post").expect("sid"),
+                name: "Synthetic Deep Post Fixture",
+                description: "Synthetic test-only Deep Search connector",
+                provider_id: "synthetic",
+                version: "0.1.0",
+                requires_credentials: false,
+                capabilities: vec![ConnectorCapability {
+                    input_kind: SearchInputKind::PostUrl,
+                    finding_types: vec![FindingType::Post],
+                    data_origin: DataOrigin::PublicWeb,
+                    summary: "Synthetic public post lookup",
+                }],
+            },
+            caps: vec![anviksha_connectors::DeepSearchCapabilityDescriptor {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                supported: true,
+                data_origin: DataOrigin::PublicWeb,
+                media_download_permitted: false,
+                description: "Synthetic post discovery fixture",
+                limitation_note: None,
+            }],
+            origin: DataOrigin::PublicWeb,
+        });
+
+        let mut reg = ConnectorRegistry::new();
+        reg.register_deep(deep_conn).expect("reg deep");
+
+        let engine = InvestigationEngine::new(
+            pool.clone(),
+            vault.clone(),
+            Arc::new(reg),
+            PolicyEngine::new(AppEnvironment::Production),
+            OutboundNetworkPolicy::public_internet_strict(),
+        );
+
+        let analyst_ctx = access_for(&analyst, vec![case_a.id().clone()]);
+        let auditor_ctx = access_for(&auditor, vec![case_a.id().clone()]);
+        let mut ledger = CustodyLedger::new();
+
+        // 1. Auditor (read-only) & cross-case Analyst denied cleanly.
+        let auditor_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-deep-aud-deny").expect("id"),
+            case_id: case_a.id().clone(),
+            investigator_id: auditor.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                target: SearchInput::post_url("https://93.184.216.34/u/target/post/1")
+                    .expect("url"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Cli,
+            cancel: None,
+        };
+        assert!(matches!(
+            engine
+                .execute_deep(Some(&auditor_ctx), &mut ledger, auditor_req)
+                .await,
+            Err(EngineError::AuthorizationDenied(_))
+        ));
+
+        let cross_case_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-deep-cross-deny").expect("id"),
+            case_id: case_b.id().clone(),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                target: SearchInput::post_url("https://93.184.216.34/u/target/post/1")
+                    .expect("url"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Api,
+            cancel: None,
+        };
+        assert!(matches!(
+            engine
+                .execute_deep(Some(&analyst_ctx), &mut ledger, cross_case_req)
+                .await,
+            Err(EngineError::AuthorizationDenied(_))
+        ));
+
+        // 2. Unsupported capability rejected explicitly without silent downgrade to Normal Search.
+        let unsupported_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-deep-unsup").expect("id"),
+            case_id: case_a.id().clone(),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability:
+                    anviksha_connectors::DeepSearchCapabilityKind::PublicEngagementCollection,
+                target: SearchInput::post_url("https://93.184.216.34/u/target/post/1")
+                    .expect("url"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Api,
+            cancel: None,
+        };
+        assert!(matches!(
+            engine
+                .execute_deep(Some(&analyst_ctx), &mut ledger, unsupported_req)
+                .await,
+            Err(EngineError::UnsupportedCapability { .. })
+        ));
+
+        // 3. Disallowed media download yields failed connector report cleanly without downloading media.
+        let media_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-deep-media-block").expect("id"),
+            case_id: case_a.id().clone(),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                target: SearchInput::post_url("https://93.184.216.34/u/target/post/1")
+                    .expect("url"),
+                allow_media_download: true,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Api,
+            cancel: None,
+        };
+        let media_out = engine
+            .execute_deep(Some(&analyst_ctx), &mut ledger, media_req)
+            .await
+            .expect("failed connector returns outcome with Failed state");
+        assert_eq!(
+            media_out.investigation.status(),
+            InvestigationStatus::Failed
+        );
+
+        // 4. Valid Deep Search execution captures SHA-256 snapshot in EvidenceVault + persists finding with PublicOsint origin.
+        let valid_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-deep-eng-1").expect("id"),
+            case_id: case_a.id().clone(),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                target: SearchInput::post_url("https://93.184.216.34/u/target/post/1")
+                    .expect("url"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Api,
+            cancel: None,
+        };
+        let ok_out = engine
+            .execute_deep(Some(&analyst_ctx), &mut ledger, valid_req)
+            .await
+            .expect("valid deep search");
+        assert_eq!(
+            ok_out.investigation.status(),
+            InvestigationStatus::Completed
+        );
+        assert_eq!(ok_out.findings.len(), 1);
+        let f = &ok_out.findings[0];
+        assert!(f.is_public_osint());
+        assert_eq!(f.status(), FindingStatus::Observed);
+        assert!(f.evidence().has_captured_payload());
+        let ev_verify = vault
+            .verify_integrity(
+                &pool,
+                &mut ledger,
+                f.evidence().evidence_id(),
+                analyst.id(),
+                RequestOrigin::Api,
+                anviksha_evidence::CustodyEventId::new("ce-deep-verify-1").expect("cid"),
+                anviksha_core::Timestamp::now_utc().expect("clock"),
+            )
+            .await
+            .expect("vault integrity check succeeds");
+        match ev_verify {
+            anviksha_evidence::VerificationStatus::Verified { sha256, .. } => {
+                assert_eq!(Some(&sha256), f.evidence().sha256());
+            }
+            other => panic!("expected Verified status, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bluesky_engine_executes_deep_vaults_sha256_enforces_rbac_and_partial_failures() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let fail_likes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_ref = Arc::clone(&fail_likes);
+
+        let srv_handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let do_fail = fail_ref.load(std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or("");
+                    let (status, body) = if line.contains("getProfile") {
+                        (
+                            "200 OK",
+                            r#"{"did":"did:plc:eng1","handle":"engtest.bsky.social"}"#.to_owned(),
+                        )
+                    } else if line.contains("getAuthorFeed") {
+                        (
+                            "200 OK",
+                            r#"{
+                                "feed": [{
+                                    "post": {
+                                        "uri": "at://did:plc:eng1/app.bsky.feed.post/p1",
+                                        "author": {"did":"did:plc:eng1","handle":"engtest.bsky.social"},
+                                        "record": {"text":"Engine deep search fixture","createdAt":"2026-12-12T09:00:00Z"},
+                                        "likeCount": 4,
+                                        "repostCount": 1
+                                    }
+                                }]
+                            }"#
+                            .to_owned(),
+                        )
+                    } else if line.contains("getLikes") {
+                        if do_fail {
+                            (
+                                "429 Too Many Requests",
+                                r#"{"error":"RateLimit"}"#.to_owned(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"likes":[{"createdAt":"2026-12-12T09:05:00Z","actor":{"did":"did:plc:lk1","handle":"lk1.bsky.social"}}]}"#.to_owned(),
+                            )
+                        }
+                    } else if line.contains("getRepostedBy") {
+                        ("200 OK", r#"{"repostedBy":[]}"#.to_owned())
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(raw.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let (_env, pool, vault, analyst, case_a) = setup_db_and_vault("bsky_eng").await;
+        let bsky = anviksha_connectors::BlueskyConnector::new_loopback_mock(
+            format!("http://{addr}"),
+            anviksha_connectors::HttpRequestConfig {
+                timeout: Duration::from_secs(2),
+                retry: anviksha_connectors::RetryPolicy {
+                    max_retries: 0,
+                    base_backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(50),
+                    respect_retry_after: false,
+                },
+                rate_limit: anviksha_connectors::RateLimitPolicy {
+                    min_interval: Duration::ZERO,
+                },
+                max_response_bytes: 512 * 1024,
+                user_agent: "anviksha-eng-test/0.1".to_owned(),
+            },
+            anviksha_connectors::BlueskyCollectionBounds::default(),
+        )
+        .expect("bsky loopback");
+
+        let mut reg = ConnectorRegistry::new();
+        reg.register_deep(Arc::new(bsky)).expect("reg deep");
+
+        let engine = InvestigationEngine::new(
+            pool.clone(),
+            vault.clone(),
+            Arc::new(reg),
+            PolicyEngine::new(AppEnvironment::Production),
+            OutboundNetworkPolicy::public_internet_standard(),
+        );
+        let analyst_ctx = access_for(&analyst, vec![case_a.id().clone()]);
+        let mut ledger = CustodyLedger::new();
+
+        // 1. Cross-case denial on Bluesky Deep Search target.
+        let bad_case_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-bsky-cross").expect("id"),
+            case_id: CaseId::new("case-other-eng").expect("id"),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                target: SearchInput::username("engtest.bsky.social").expect("u"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Cli,
+            cancel: None,
+        };
+        assert!(matches!(
+            engine
+                .execute_deep(Some(&analyst_ctx), &mut ledger, bad_case_req)
+                .await,
+            Err(EngineError::AuthorizationDenied(_))
+        ));
+
+        // 2. Successful Bluesky Deep Search stores structured snapshot JSON in EvidenceVault with verified SHA-256.
+        let ok_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-bsky-ok").expect("id"),
+            case_id: case_a.id().clone(),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                target: SearchInput::profile_url("https://bsky.app/profile/engtest.bsky.social")
+                    .expect("url"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Api,
+            cancel: None,
+        };
+        let out = engine
+            .execute_deep(Some(&analyst_ctx), &mut ledger, ok_req)
+            .await
+            .expect("ok execute_deep");
+        assert_eq!(out.investigation.status(), InvestigationStatus::Completed);
+        assert!(!out.findings.is_empty());
+        let first_f = &out.findings[0];
+        assert!(first_f.is_public_osint());
+        assert!(first_f.evidence().has_captured_payload());
+
+        let ver = vault
+            .verify_integrity(
+                &pool,
+                &mut ledger,
+                first_f.evidence().evidence_id(),
+                analyst.id(),
+                RequestOrigin::Api,
+                anviksha_evidence::CustodyEventId::new("ce-bsky-v-1").expect("ce"),
+                anviksha_core::Timestamp::now_utc().expect("clock"),
+            )
+            .await
+            .expect("verify integrity");
+        assert!(ver.is_verified());
+
+        // 3. Partial engagement API failure returns CompletedWithRestrictions without fabricating 0 counts or omitting real posts.
+        fail_likes.store(true, std::sync::atomic::Ordering::SeqCst);
+        let partial_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-bsky-part").expect("id"),
+            case_id: case_a.id().clone(),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability:
+                    anviksha_connectors::DeepSearchCapabilityKind::PublicEngagementCollection,
+                target: SearchInput::username("engtest.bsky.social").expect("u"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Api,
+            cancel: None,
+        };
+        let part_out = engine
+            .execute_deep(Some(&analyst_ctx), &mut ledger, partial_req)
+            .await
+            .expect("partial returns outcome");
+        assert_eq!(
+            part_out.investigation.status(),
+            InvestigationStatus::CompletedWithRestrictions
+        );
+        assert!(part_out
+            .findings
+            .iter()
+            .any(|f| f.status() == FindingStatus::Observed));
+        assert!(part_out
+            .findings
+            .iter()
+            .any(|f| f.status() == FindingStatus::Unavailable));
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn bluesky_partial_snapshot_engine_retains_evidence_notes_and_tampering_check() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv_handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                let body = if line.contains("getProfile") {
+                    r#"{"did":"did:plc:capeng","handle":"cappedeng.bsky.social"}"#
+                } else if line.contains("getAuthorFeed") {
+                    r#"{
+                        "cursor":"more-pages-available",
+                        "feed":[{
+                            "post":{
+                                "uri":"at://did:plc:capeng/app.bsky.feed.post/3k2p1",
+                                "cid":"bafyreicapped01",
+                                "author":{"did":"did:plc:capeng","handle":"cappedeng.bsky.social"},
+                                "record":{"text":"Page 1 partial post","createdAt":"2026-12-10T10:00:00Z"}
+                            }
+                        }]
+                    }"#
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (env, pool, vault, analyst, case_a) = setup_db_and_vault("bsky_partial_eng").await;
+        let bsky = anviksha_connectors::BlueskyConnector::new_loopback_mock(
+            format!("http://{addr}"),
+            anviksha_connectors::HttpRequestConfig {
+                timeout: Duration::from_secs(2),
+                retry: anviksha_connectors::RetryPolicy {
+                    max_retries: 0,
+                    base_backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(50),
+                    respect_retry_after: false,
+                },
+                rate_limit: anviksha_connectors::RateLimitPolicy {
+                    min_interval: Duration::ZERO,
+                },
+                max_response_bytes: 512 * 1024,
+                user_agent: "anviksha-eng-partial/0.1".to_owned(),
+            },
+            anviksha_connectors::BlueskyCollectionBounds {
+                feed_page_limit: 1,
+                max_feed_pages: 1,
+                ..anviksha_connectors::BlueskyCollectionBounds::default()
+            },
+        )
+        .expect("bsky mock");
+
+        let mut reg = ConnectorRegistry::new();
+        reg.register_deep(Arc::new(bsky)).expect("reg");
+
+        let engine = InvestigationEngine::new(
+            pool.clone(),
+            vault.clone(),
+            Arc::new(reg),
+            PolicyEngine::new(AppEnvironment::Production),
+            OutboundNetworkPolicy::public_internet_standard(),
+        );
+        let analyst_ctx = access_for(&analyst, vec![case_a.id().clone()]);
+        let mut ledger = CustodyLedger::new();
+
+        let partial_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-bsky-capped").expect("id"),
+            case_id: case_a.id().clone(),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                target: SearchInput::username("cappedeng.bsky.social").expect("u"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Api,
+            cancel: None,
+        };
+
+        let out = engine
+            .execute_deep(Some(&analyst_ctx), &mut ledger, partial_req)
+            .await
+            .expect("capped deep run");
+
+        // Incomplete pagination MUST surface CompletedWithRestrictions + partial_collection=true.
+        assert_eq!(
+            out.investigation.status(),
+            InvestigationStatus::CompletedWithRestrictions
+        );
+        assert!(out.partial_collection);
+        assert!(!out.incomplete_reasons.is_empty());
+
+        // Evidence custody metadata and stored JSON preserve partial status cleanly.
+        let ev_id = out.findings[0].evidence().evidence_id();
+        let custody_ev = ledger.events_for_evidence(ev_id);
+        assert!(custody_ev.iter().any(|ev| ev
+            .metadata()
+            .entries()
+            .get("collection_notes")
+            .is_some_and(|v| v.contains("collection_status=PARTIAL"))));
+
+        // Unauthorized Analyst export is denied cleanly; untampered verify succeeds; tampered blob fails verify.
+        let policy = PolicyEngine::new(AppEnvironment::Production);
+        let export_dest = env.root.join("denied_export.json");
+        assert!(matches!(
+            vault
+                .export_evidence(
+                    &pool,
+                    &mut ledger,
+                    &policy,
+                    Some(&analyst_ctx),
+                    ev_id,
+                    &export_dest,
+                    anviksha_evidence::CustodyEventId::new("ce-exp-v").expect("ce"),
+                    anviksha_evidence::CustodyEventId::new("ce-exp-e").expect("ce"),
+                    anviksha_core::Timestamp::now_utc().expect("clock"),
+                    "unauthorized analyst export",
+                )
+                .await,
+            Err(anviksha_evidence::EvidenceError::AuthorizationDenied(_))
+        ));
+
+        let stored_blob = env
+            .vault_dir
+            .join("cases")
+            .join(case_a.id().as_str())
+            .join("objects")
+            .join(format!("{}.evd", ev_id.as_str()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&stored_blob, fs::Permissions::from_mode(0o644));
+        }
+        let mut tampered = fs::read(&stored_blob).expect("read vaulted");
+        tampered[0] ^= 0xFF;
+        fs::write(&stored_blob, tampered).expect("tamper byte");
+
+        let ver = vault
+            .verify_integrity(
+                &pool,
+                &mut ledger,
+                ev_id,
+                analyst.id(),
+                RequestOrigin::Api,
+                anviksha_evidence::CustodyEventId::new("ce-tamper-chk").expect("ce"),
+                anviksha_core::Timestamp::now_utc().expect("clock"),
+            )
+            .await
+            .expect("verify runs cleanly on tampered file");
+        assert!(!ver.is_verified());
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mastodon_engine_multi_connector_routing_partial_evidence_and_case_isolation() {
+        let masto_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind masto");
+        let masto_addr = masto_listener.local_addr().expect("addr");
+        let masto_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = masto_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                let (extra_hdr, body) = if line.contains("/api/v1/accounts/lookup") {
+                    (
+                        "",
+                        r#"{"id":"11","username":"mastoeng","acct":"mastoeng","url":"https://mastodon.example/@mastoeng"}"#,
+                    )
+                } else if line.contains("/api/v1/accounts/11/statuses") {
+                    // Emits Link rel="next" header so max_status_pages=1 terminates cleanly as PARTIAL!
+                    (
+                        "Link: <https://mastodon.example/api/v1/accounts/11/statuses?max_id=next>; rel=\"next\"\r\n",
+                        r#"[{"id":"901","created_at":"2026-12-10T10:00:00Z","visibility":"public","content":"<p>Engine Masto post</p>","url":"https://mastodon.example/@mastoeng/901","account":{"id":"11","username":"mastoeng","acct":"mastoeng"}}]"#,
+                    )
+                } else {
+                    ("", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
+                    body.len(),
+                    extra_hdr,
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (_env, pool, vault, analyst, case_a) = setup_db_and_vault("masto_eng").await;
+        // Register BOTH BlueskyConnector and MastodonConnector cleanly inside one registry.
+        let bsky = anviksha_connectors::BlueskyConnector::new_loopback_mock(
+            format!("http://{masto_addr}"),
+            anviksha_connectors::HttpRequestConfig::default(),
+            anviksha_connectors::BlueskyCollectionBounds::default(),
+        )
+        .expect("bsky mock");
+        let masto = anviksha_connectors::MastodonConnector::new_loopback_mock(
+            format!("http://{masto_addr}"),
+            anviksha_connectors::HttpRequestConfig {
+                timeout: Duration::from_secs(2),
+                retry: anviksha_connectors::RetryPolicy {
+                    max_retries: 0,
+                    base_backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(50),
+                    respect_retry_after: false,
+                },
+                rate_limit: anviksha_connectors::RateLimitPolicy {
+                    min_interval: Duration::ZERO,
+                },
+                max_response_bytes: 512 * 1024,
+                user_agent: "anviksha-eng-masto/0.1".to_owned(),
+            },
+            anviksha_connectors::MastodonCollectionBounds {
+                status_page_limit: 5,
+                max_status_pages: 1,
+                ..anviksha_connectors::MastodonCollectionBounds::default()
+            },
+            Some("mastodon.example"),
+            &["mastodon.example"],
+            None,
+        )
+        .expect("masto mock");
+
+        let mut reg = ConnectorRegistry::new();
+        reg.register_deep(Arc::new(bsky)).expect("reg bsky");
+        reg.register_deep(Arc::new(masto)).expect("reg masto");
+
+        let engine = InvestigationEngine::new(
+            pool.clone(),
+            vault.clone(),
+            Arc::new(reg),
+            PolicyEngine::new(AppEnvironment::Production),
+            OutboundNetworkPolicy::public_internet_standard(),
+        );
+        let analyst_ctx = access_for(&analyst, vec![case_a.id().clone()]);
+        let mut ledger = CustodyLedger::new();
+
+        // 1. Unallowlisted target fails with UnsupportedCapability rather than silent fallback.
+        let unsupported_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-masto-unsup").expect("id"),
+            case_id: case_a.id().clone(),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                target: SearchInput::profile_url("https://untrusted.social/@mastoeng")
+                    .expect("url"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Api,
+            cancel: None,
+        };
+        assert!(matches!(
+            engine
+                .execute_deep(Some(&analyst_ctx), &mut ledger, unsupported_req)
+                .await,
+            Err(EngineError::UnsupportedCapability { .. })
+        ));
+
+        // 2. Allowlisted Mastodon profile routes strictly to `mastodon-public` (ignoring Bluesky),
+        //    retains partial collection status in vault custody notes, and verifies SHA-256.
+        let masto_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-masto-ok").expect("id"),
+            case_id: case_a.id().clone(),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                target: SearchInput::profile_url("https://mastodon.example/@mastoeng")
+                    .expect("url"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Api,
+            cancel: None,
+        };
+        let out = engine
+            .execute_deep(Some(&analyst_ctx), &mut ledger, masto_req)
+            .await
+            .expect("masto deep succeeds");
+        assert_eq!(out.connector_reports.len(), 1);
+        assert_eq!(
+            out.connector_reports[0].connector_id.as_str(),
+            "mastodon-public"
+        );
+        assert_eq!(
+            out.investigation.status(),
+            InvestigationStatus::CompletedWithRestrictions
+        );
+        assert!(out.partial_collection);
+        assert!(out.findings[0].evidence().has_captured_payload());
+
+        let ev_id = out.findings[0].evidence().evidence_id();
+        assert!(ledger.events_for_evidence(ev_id).iter().any(|e| {
+            e.metadata()
+                .entries()
+                .get("collection_notes")
+                .is_some_and(|n| n.contains("collection_status=PARTIAL"))
+        }));
+        let ver = vault
+            .verify_integrity(
+                &pool,
+                &mut ledger,
+                ev_id,
+                analyst.id(),
+                RequestOrigin::Api,
+                anviksha_evidence::CustodyEventId::new("ce-masto-v1").expect("ce"),
+                anviksha_core::Timestamp::now_utc().expect("clock"),
+            )
+            .await
+            .expect("verify integrity");
+        assert!(ver.is_verified());
+
+        masto_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn reddit_engine_multi_connector_routing_partial_evidence_tamper_and_case_isolation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind reddit");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                let body = if line.starts_with("POST /api/v1/access_token") {
+                    r#"{"access_token":"eng-reddit-tok","token_type":"bearer","expires_in":3600}"#
+                } else if line.contains("/r/rust/about") {
+                    r#"{"kind":"t5","data":{"id":"2qh3l","display_name":"rust","display_name_prefixed":"r/rust","title":"Rust","subscribers":100,"subreddit_type":"public","created_utc":1359000000.0}}"#
+                } else if line.contains("/r/rust/new") {
+                    // Emits `after` cursor while max_listing_pages=1 -> PARTIAL collection
+                    r#"{"kind":"Listing","data":{"after":"t3_nextpage","children":[{"kind":"t3","data":{"id":"rp1","author":"eng_user","subreddit_name_prefixed":"r/rust","title":"Engine Reddit Post","selftext":"Body","permalink":"/r/rust/comments/rp1/engine/","created_utc":1700000100.0,"score":10,"num_comments":0}}]}}"#
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (env, pool, vault, analyst, case_a) = setup_db_and_vault("reddit_eng").await;
+        let bsky = anviksha_connectors::BlueskyConnector::new_loopback_mock(
+            format!("http://{addr}"),
+            anviksha_connectors::HttpRequestConfig::default(),
+            anviksha_connectors::BlueskyCollectionBounds::default(),
+        )
+        .expect("bsky mock");
+        let reddit = anviksha_connectors::RedditConnector::new_loopback_mock(
+            format!("http://{addr}/api/v1/access_token"),
+            format!("http://{addr}"),
+            anviksha_connectors::HttpRequestConfig {
+                timeout: Duration::from_secs(2),
+                retry: anviksha_connectors::RetryPolicy {
+                    max_retries: 0,
+                    base_backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(50),
+                    respect_retry_after: false,
+                },
+                rate_limit: anviksha_connectors::RateLimitPolicy {
+                    min_interval: Duration::ZERO,
+                },
+                max_response_bytes: 512 * 1024,
+                user_agent: "anviksha-eng-reddit/0.1".to_owned(),
+            },
+            anviksha_connectors::RedditCollectionBounds {
+                listing_page_limit: 5,
+                max_listing_pages: 1,
+                ..anviksha_connectors::RedditCollectionBounds::default()
+            },
+            true,
+            Some(anviksha_config::SecretString::new("eng-cid").expect("c")),
+            Some(anviksha_config::SecretString::new("eng-csec").expect("s")),
+            Some("linux:anviksha-eng:0.1 (by /u/eng)"),
+        )
+        .expect("reddit mock");
+
+        let mut reg = ConnectorRegistry::new();
+        reg.register_deep(Arc::new(bsky)).expect("reg bsky");
+        reg.register_deep(Arc::new(reddit)).expect("reg reddit");
+
+        let engine = InvestigationEngine::new(
+            pool.clone(),
+            vault.clone(),
+            Arc::new(reg),
+            PolicyEngine::new(AppEnvironment::Production),
+            OutboundNetworkPolicy::public_internet_standard(),
+        );
+        let analyst_ctx = access_for(&analyst, vec![case_a.id().clone()]);
+        let case_b = CaseId::new("case-b-isolated").expect("b");
+        let mut ledger = CustodyLedger::new();
+
+        // Cross-case denied cleanly.
+        let cross_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-red-cross").expect("id"),
+            case_id: case_b.clone(),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                target: SearchInput::profile_url("https://www.reddit.com/r/rust").expect("url"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Api,
+            cancel: None,
+        };
+        assert!(matches!(
+            engine
+                .execute_deep(Some(&analyst_ctx), &mut ledger, cross_req)
+                .await,
+            Err(EngineError::AuthorizationDenied(_))
+        ));
+
+        // Valid subreddit investigation routes strictly to `reddit-public`, vaults SHA-256 snapshot,
+        // retains partial collection status, and detects storage tampering.
+        let red_req = DeepInvestigationRequest {
+            investigation_id: InvestigationId::new("inv-red-ok").expect("id"),
+            case_id: case_a.id().clone(),
+            investigator_id: analyst.id().clone(),
+            query: anviksha_connectors::DeepCollectionQuery {
+                capability: anviksha_connectors::DeepSearchCapabilityKind::PublicPostDiscovery,
+                target: SearchInput::profile_url("https://www.reddit.com/r/rust").expect("url"),
+                allow_media_download: false,
+                prior_snapshot: None,
+                comparison_snapshot: None,
+            },
+            allowed_connectors: None,
+            allow_private_network_targets: false,
+            limits: CollectionLimits::default(),
+            origin: RequestOrigin::Api,
+            cancel: None,
+        };
+        let out = engine
+            .execute_deep(Some(&analyst_ctx), &mut ledger, red_req)
+            .await
+            .expect("reddit deep ok");
+        assert_eq!(out.connector_reports.len(), 1);
+        assert_eq!(
+            out.connector_reports[0].connector_id.as_str(),
+            "reddit-public"
+        );
+        assert!(out.partial_collection);
+        assert_eq!(
+            out.investigation.status(),
+            InvestigationStatus::CompletedWithRestrictions
+        );
+
+        let ev_id = out.findings[0].evidence().evidence_id();
+        let ver = vault
+            .verify_integrity(
+                &pool,
+                &mut ledger,
+                ev_id,
+                analyst.id(),
+                RequestOrigin::Api,
+                anviksha_evidence::CustodyEventId::new("ce-red-v1").expect("ce"),
+                anviksha_core::Timestamp::now_utc().expect("clock"),
+            )
+            .await
+            .expect("verify integrity");
+        assert!(ver.is_verified());
+
+        // Simulate file tampering inside the vault and confirm tamper detection rejects export!
+        let stored_blob = env
+            .vault_dir
+            .join("cases")
+            .join(case_a.id().as_str())
+            .join("objects")
+            .join(format!("{}.evd", ev_id.as_str()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&stored_blob, std::fs::Permissions::from_mode(0o644));
+        }
+        let mut tampered = std::fs::read(&stored_blob).expect("read vaulted");
+        tampered[0] ^= 0xFF;
+        std::fs::write(&stored_blob, tampered).expect("tamper byte");
+        let ver_tampered = vault
+            .verify_integrity(
+                &pool,
+                &mut ledger,
+                ev_id,
+                analyst.id(),
+                RequestOrigin::Api,
+                anviksha_evidence::CustodyEventId::new("ce-red-v2").expect("ce"),
+                anviksha_core::Timestamp::now_utc().expect("clock"),
+            )
+            .await
+            .expect("tamper check ran");
+        assert!(!ver_tampered.is_verified());
+
+        // Unauthorized Analyst export is also denied cleanly.
+        let policy = PolicyEngine::new(AppEnvironment::Production);
+        let export_dest = env.root.join("reddit_denied_export.json");
+        assert!(matches!(
+            vault
+                .export_evidence(
+                    &pool,
+                    &mut ledger,
+                    &policy,
+                    Some(&analyst_ctx),
+                    ev_id,
+                    &export_dest,
+                    anviksha_evidence::CustodyEventId::new("ce-red-exp-v").expect("ce"),
+                    anviksha_evidence::CustodyEventId::new("ce-red-exp-e").expect("ce"),
+                    anviksha_core::Timestamp::now_utc().expect("clock"),
+                    "unauthorized analyst export",
+                )
+                .await,
+            Err(anviksha_evidence::EvidenceError::AuthorizationDenied(_))
+        ));
+
+        srv.abort();
     }
 }

@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use crate::error::{ConnectorError, ConnectorResult};
 use crate::input::SearchInput;
 use crate::result::ConnectorSearchOutcome;
-use crate::status::{ConnectorMetadata, ConnectorStatus, HealthCheckResult};
+use crate::status::{ConnectorDiagnostics, ConnectorMetadata, ConnectorStatus, HealthCheckResult};
 
 /// Per-execution context passed into a connector search call.
 ///
@@ -46,6 +46,33 @@ pub trait Connector: Send + Sync {
         ctx: &ConnectorExecutionContext,
         input: &SearchInput,
     ) -> ConnectorResult<ConnectorSearchOutcome>;
+
+    /// Returns secret-free runtime diagnostics distinguishing reachability from capability support.
+    fn diagnostics(&self) -> ConnectorDiagnostics {
+        let meta = self.metadata();
+        let status = self.status();
+        ConnectorDiagnostics {
+            connector_id: meta.id.clone(),
+            status,
+            api_reachability: match status {
+                ConnectorStatus::Active => "REACHABLE",
+                ConnectorStatus::Limited => "LIMITED_OR_UNPROBED",
+                ConnectorStatus::EvidenceImport => "LOCAL_STORAGE",
+                ConnectorStatus::ApiRequired => "API_KEY_REQUIRED",
+                ConnectorStatus::Unavailable => "UNAVAILABLE",
+            },
+            last_successful_health_check: None,
+            last_collection_attempt: None,
+            last_successful_collection: None,
+            request_success_total: 0,
+            request_failure_total: 0,
+            rate_limit_total: 0,
+            timeout_total: 0,
+            partial_collection_total: 0,
+            capability_availability_note:
+                "Health reachability does not guarantee all individual search capabilities",
+        }
+    }
 }
 
 /// Application-boundary security check required before executing any connector for a case.

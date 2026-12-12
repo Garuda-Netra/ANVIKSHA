@@ -28,10 +28,11 @@ pub mod state;
 
 pub use auth::{AuthProvider, ProductionUnconfiguredAuthProvider};
 pub use dto::{
-    CaseResponseDto, CreateCaseRequestDto, FindingResponseDto, GenerateReportRequestDto,
+    CaseResponseDto, CreateCaseRequestDto, DeepCapabilityItemDto, DeepConnectorCapabilitiesDto,
+    DeepInvestigationExecutionResponseDto, FindingResponseDto, GenerateReportRequestDto,
     GeneratedReportResponseDto, HealthResponseDto, InvestigationDetailResponseDto,
     InvestigationExecutionResponseDto, InvestigationResponseDto, SessionIdentityResponseDto,
-    StartInvestigationRequestDto,
+    StartDeepInvestigationRequestDto, StartInvestigationRequestDto,
 };
 pub use error::{
     error_envelope, ok_envelope, ApiError, ApiErrorResponse, ApiSuccessResponse, RequestId,
@@ -1309,5 +1310,926 @@ mod tests {
         let audit_dbg = format!("{audits:?}");
         assert!(!audit_dbg.contains("Bearer "));
         assert!(!audit_dbg.contains("sub-alice"));
+    }
+
+    #[tokio::test]
+    async fn bluesky_deep_investigations_api_route_rbac_validation_and_evidence() {
+        // 1. Spawn local deterministic Bluesky XRPC mock server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let bsky_addr = listener.local_addr().expect("addr");
+        let bsky_handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or("");
+                    let body = if line.contains("resolveHandle") {
+                        r#"{"did":"did:plc:api77"}"#
+                    } else if line.contains("getPostThread") {
+                        r#"{
+                            "thread": {
+                                "$type": "app.bsky.feed.defs#threadViewPost",
+                                "post": {
+                                    "uri": "at://did:plc:api77/app.bsky.feed.post/3k2apipost",
+                                    "cid": "bafyreiapi",
+                                    "author": {"did":"did:plc:api77","handle":"apibsky.bsky.social"},
+                                    "record": {"text":"API deep search post","createdAt":"2026-12-12T10:00:00Z"},
+                                    "replyCount": 1,
+                                    "repostCount": 2,
+                                    "likeCount": 5
+                                },
+                                "replies": [{
+                                    "$type": "app.bsky.feed.defs#threadViewPost",
+                                    "post": {
+                                        "uri": "at://did:plc:rep77/app.bsky.feed.post/3k2apirep",
+                                        "author": {"did":"did:plc:rep77","handle":"replier.bsky.social"},
+                                        "record": {"text":"Reply captured over REST API","createdAt":"2026-12-12T10:02:00Z"}
+                                    }
+                                }]
+                            }
+                        }"#
+                    } else if line.contains("getLikes") {
+                        r#"{"likes":[{"createdAt":"2026-12-12T10:01:00Z","actor":{"did":"did:plc:apilk","handle":"apilk.bsky.social"}}]}"#
+                    } else if line.contains("getRepostedBy") {
+                        r#"{"repostedBy":[{"did":"did:plc:apirp","handle":"apirp.bsky.social"}]}"#
+                    } else {
+                        "{}"
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(raw.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let env = TempApiEnv::new("bsky-deep-api");
+        let vault_cfg =
+            EvidenceStorageConfig::new(env.vault_dir.to_string_lossy().as_ref(), 2 * 1024 * 1024)
+                .expect("vault cfg");
+        let vault = EvidenceVault::new(&vault_cfg).expect("vault");
+        let db_cfg = DatabaseConfig::from_url(&env.db_url, None).expect("db");
+        let pool = DatabasePool::connect(
+            &db_cfg,
+            false,
+            StoragePoolConfig::for_backend(DatabaseBackend::Sqlite),
+        )
+        .await
+        .expect("pool");
+        pool.migrate().await.expect("migrate");
+
+        let inv_a = InvestigatorIdentity::new(
+            InvestigatorId::new("inv-a").expect("id"),
+            "analyst_a",
+            None,
+            InvestigatorRole::Analyst,
+            true,
+        )
+        .expect("inv a");
+        let inv_b = InvestigatorIdentity::new(
+            InvestigatorId::new("inv-b").expect("id"),
+            "analyst_b",
+            None,
+            InvestigatorRole::Analyst,
+            true,
+        )
+        .expect("inv b");
+        let inv_aud = InvestigatorIdentity::new(
+            InvestigatorId::new("inv-aud").expect("id"),
+            "auditor_a",
+            None,
+            InvestigatorRole::Auditor,
+            true,
+        )
+        .expect("aud");
+        let c_ts = ts("2026-12-10T00:00:00Z");
+        InvestigatorRepository::create(&pool, &inv_a, c_ts)
+            .await
+            .expect("ins a");
+        InvestigatorRepository::create(&pool, &inv_b, c_ts)
+            .await
+            .expect("ins b");
+        InvestigatorRepository::create(&pool, &inv_aud, c_ts)
+            .await
+            .expect("ins aud");
+
+        let case_a = CaseIdentity::new(
+            CaseId::new("case-a").expect("id"),
+            "CASE-BSKY-A",
+            "Bluesky Deep Search Case",
+            inv_a.id().clone(),
+            CaseStatus::Open,
+            c_ts,
+        )
+        .expect("case a");
+        CaseRepository::create(&pool, &case_a)
+            .await
+            .expect("ins case");
+
+        let bsky = anviksha_connectors::BlueskyConnector::new_loopback_mock(
+            format!("http://{bsky_addr}"),
+            anviksha_connectors::HttpRequestConfig {
+                timeout: Duration::from_secs(2),
+                retry: anviksha_connectors::RetryPolicy::default(),
+                rate_limit: anviksha_connectors::RateLimitPolicy {
+                    min_interval: Duration::ZERO,
+                },
+                max_response_bytes: 512 * 1024,
+                user_agent: "anviksha-api-bsky/0.1".to_owned(),
+            },
+            anviksha_connectors::BlueskyCollectionBounds::default(),
+        )
+        .expect("bsky mock");
+
+        let mut registry = ConnectorRegistry::new();
+        registry
+            .register_deep(Arc::new(bsky))
+            .expect("register deep");
+
+        let sec_cfg = ApiSecurityConfig::production_default();
+        let engine = Arc::new(InvestigationEngine::new(
+            pool.clone(),
+            vault,
+            Arc::new(registry),
+            PolicyEngine::new(sec_cfg.environment),
+            OutboundNetworkPolicy::public_internet_standard(),
+        ));
+
+        let mut auth = TestPrincipalAuthProvider::new();
+        auth.insert_token(
+            "tok-a",
+            AccessContext::new(
+                AuthenticatedActor::from_identity(inv_a),
+                AuthenticationOutcome::Authenticated,
+                vec![CaseId::new("case-a").expect("ca")],
+                RequestOrigin::Api,
+                c_ts,
+            ),
+        );
+        auth.insert_token(
+            "tok-b",
+            AccessContext::new(
+                AuthenticatedActor::from_identity(inv_b),
+                AuthenticationOutcome::Authenticated,
+                vec![CaseId::new("case-b").expect("cb")],
+                RequestOrigin::Api,
+                c_ts,
+            ),
+        );
+        auth.insert_token(
+            "tok-aud",
+            AccessContext::new(
+                AuthenticatedActor::from_identity(inv_aud),
+                AuthenticationOutcome::Authenticated,
+                vec![CaseId::new("case-a").expect("ca")],
+                RequestOrigin::Api,
+                c_ts,
+            ),
+        );
+
+        let app =
+            build_router(ApiState::new(pool, engine, sec_cfg).with_auth_provider(Arc::new(auth)));
+
+        // 1. Capabilities endpoint requires auth, then returns bluesky-public descriptors.
+        let cap_unauth = Request::builder()
+            .uri("/api/v1/deep-investigations/capabilities")
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(cap_unauth).await.expect("r").status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let cap_auth = Request::builder()
+            .uri("/api/v1/deep-investigations/capabilities")
+            .header(header::AUTHORIZATION, "Bearer tok-a")
+            .body(Body::empty())
+            .expect("req");
+        let (st_cap, _, j_cap) =
+            read_json_body(app.clone().oneshot(cap_auth).await.expect("resp")).await;
+        assert_eq!(st_cap, StatusCode::OK);
+        assert_eq!(j_cap["data"][0]["connector_id"], "bluesky-public");
+
+        // 2. Sending mode="deep_search" to /investigations rejects rather than silently downgrading.
+        let legacy_deep = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/investigations")
+            .header(header::AUTHORIZATION, "Bearer tok-a")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "investigation_id": "inv-wrong-route",
+                    "mode": "deep_search",
+                    "input_kind": "post_url",
+                    "input_value": "https://bsky.app/profile/apibsky.bsky.social/post/3k2apipost"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        let (st_leg, _, j_leg) =
+            read_json_body(app.clone().oneshot(legacy_deep).await.expect("resp")).await;
+        assert_eq!(st_leg, StatusCode::BAD_REQUEST);
+        assert_eq!(j_leg["error_code"], "DEEP_SEARCH_ROUTE_REQUIRED");
+
+        // 3. RBAC & case isolation enforced on POST /deep-investigations (Auditor & Analyst B denied).
+        let post_aud = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/deep-investigations")
+            .header(header::AUTHORIZATION, "Bearer tok-aud")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "investigation_id": "inv-aud-deny",
+                    "capability": "public_comment_collection",
+                    "input_kind": "post_url",
+                    "input_value": "https://bsky.app/profile/apibsky.bsky.social/post/3k2apipost"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(post_aud).await.expect("r").status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let post_cross = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/deep-investigations")
+            .header(header::AUTHORIZATION, "Bearer tok-b")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "investigation_id": "inv-cross-deny",
+                    "capability": "public_engagement_collection",
+                    "input_kind": "post_url",
+                    "input_value": "https://bsky.app/profile/apibsky.bsky.social/post/3k2apipost"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(post_cross).await.expect("r").status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 4. Valid authenticated Deep Search execution collects Bluesky post, comments, & engagement with SHA-256 evidence.
+        let ok_deep = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/deep-investigations")
+            .header(header::AUTHORIZATION, "Bearer tok-a")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-request-id", "req-bsky-deep-1")
+            .body(Body::from(
+                json!({
+                    "investigation_id": "inv-bsky-api-1",
+                    "capability": "public_engagement_collection",
+                    "input_kind": "post_url",
+                    "input_value": "https://bsky.app/profile/apibsky.bsky.social/post/3k2apipost"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        let (st_ok, _, j_ok) =
+            read_json_body(app.clone().oneshot(ok_deep).await.expect("resp")).await;
+        assert_eq!(st_ok, StatusCode::CREATED);
+        assert_eq!(j_ok["request_id"], "req-bsky-deep-1");
+        assert_eq!(j_ok["data"]["capability"], "PUBLIC_ENGAGEMENT_COLLECTION");
+        assert_eq!(j_ok["data"]["investigation"]["status"], "COMPLETED");
+        let f0 = &j_ok["data"]["findings"][0];
+        assert_eq!(f0["status"], "OBSERVED");
+        assert_eq!(f0["origin_classification"], "PUBLIC_OSINT");
+        assert_eq!(f0["evidence_sha256"].as_str().expect("sha").len(), 64);
+
+        // 5. Invalid capability rejected cleanly with 400.
+        let bad_cap = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/deep-investigations")
+            .header(header::AUTHORIZATION, "Bearer tok-a")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "investigation_id": "inv-bad-cap",
+                    "capability": "private_dm_harvesting",
+                    "input_kind": "username",
+                    "input_value": "apibsky.bsky.social"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        let (st_bc, _, j_bc) = read_json_body(app.oneshot(bad_cap).await.expect("resp")).await;
+        assert_eq!(st_bc, StatusCode::BAD_REQUEST);
+        assert_eq!(j_bc["error_code"], "INVALID_DEEP_CAPABILITY");
+
+        bsky_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn deep_capabilities_exposes_safe_diagnostics_and_partial_collection_status() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let bsky_handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                let body = if line.contains("getProfile") {
+                    r#"{"did":"did:plc:apidiag","handle":"diag.bsky.social"}"#
+                } else if line.contains("getAuthorFeed") {
+                    r#"{
+                        "cursor":"cap-next",
+                        "feed":[{
+                            "post":{
+                                "uri":"at://did:plc:apidiag/app.bsky.feed.post/3k2ap1",
+                                "cid":"bafyreidiag01",
+                                "author":{"did":"did:plc:apidiag","handle":"diag.bsky.social"},
+                                "record":{"text":"API capped post","createdAt":"2026-12-12T08:00:00Z"}
+                            }
+                        }]
+                    }"#
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let _env = TempApiEnv::new("api-bsky-diag");
+        let vault_cfg =
+            EvidenceStorageConfig::new(_env.vault_dir.to_string_lossy().as_ref(), 2 * 1024 * 1024)
+                .expect("vault cfg");
+        let vault = EvidenceVault::new(&vault_cfg).expect("vault");
+        let db_cfg = DatabaseConfig::from_url(&_env.db_url, None).expect("db");
+        let pool = DatabasePool::connect(
+            &db_cfg,
+            false,
+            StoragePoolConfig::for_backend(DatabaseBackend::Sqlite),
+        )
+        .await
+        .expect("pool");
+        pool.migrate().await.expect("migrate");
+
+        let c_ts = ts("2026-12-10T00:00:00Z");
+        let inv_a = InvestigatorIdentity::new(
+            InvestigatorId::new("inv-a-diag").expect("id"),
+            "analyst_diag",
+            None,
+            InvestigatorRole::Analyst,
+            true,
+        )
+        .expect("inv a");
+        InvestigatorRepository::create(&pool, &inv_a, c_ts)
+            .await
+            .expect("ins a");
+        let case_a = CaseIdentity::new(
+            CaseId::new("case-a").expect("id"),
+            "CASE-DIAG-A",
+            "Bluesky Diag Case",
+            inv_a.id().clone(),
+            CaseStatus::Open,
+            c_ts,
+        )
+        .expect("case a");
+        CaseRepository::create(&pool, &case_a)
+            .await
+            .expect("ins case");
+
+        let bsky = anviksha_connectors::BlueskyConnector::new_loopback_mock(
+            format!("http://{addr}"),
+            anviksha_connectors::HttpRequestConfig {
+                timeout: Duration::from_secs(2),
+                retry: anviksha_connectors::RetryPolicy {
+                    max_retries: 0,
+                    base_backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(50),
+                    respect_retry_after: false,
+                },
+                rate_limit: anviksha_connectors::RateLimitPolicy {
+                    min_interval: Duration::ZERO,
+                },
+                max_response_bytes: 512 * 1024,
+                user_agent: "anviksha-api-diag/0.1".to_owned(),
+            },
+            anviksha_connectors::BlueskyCollectionBounds {
+                feed_page_limit: 1,
+                max_feed_pages: 1,
+                ..anviksha_connectors::BlueskyCollectionBounds::default()
+            },
+        )
+        .expect("bsky mock");
+        let _ = bsky.health_check().await.expect("health ok");
+
+        let mut reg = ConnectorRegistry::new();
+        reg.register_deep(Arc::new(bsky)).expect("reg deep");
+
+        let sec_cfg = ApiSecurityConfig::production_default();
+        let engine = Arc::new(InvestigationEngine::new(
+            pool.clone(),
+            vault,
+            Arc::new(reg),
+            PolicyEngine::new(sec_cfg.environment),
+            OutboundNetworkPolicy::public_internet_standard(),
+        ));
+        let mut auth = TestPrincipalAuthProvider::new();
+        auth.insert_token(
+            "tok-diag",
+            AccessContext::new(
+                AuthenticatedActor::from_identity(inv_a),
+                AuthenticationOutcome::Authenticated,
+                vec![CaseId::new("case-a").expect("ca")],
+                RequestOrigin::Api,
+                c_ts,
+            ),
+        );
+        let app =
+            build_router(ApiState::new(pool, engine, sec_cfg).with_auth_provider(Arc::new(auth)));
+
+        let partial_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/deep-investigations")
+            .header(header::AUTHORIZATION, "Bearer tok-diag")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "investigation_id": "inv-api-partial-1",
+                    "capability": "public_post_discovery",
+                    "input_kind": "username",
+                    "input_value": "diag.bsky.social"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        let (st_part, _, j_part) =
+            read_json_body(app.clone().oneshot(partial_req).await.expect("resp")).await;
+        assert_eq!(st_part, StatusCode::CREATED);
+        assert_eq!(
+            j_part["data"]["investigation"]["status"],
+            "COMPLETED_WITH_RESTRICTIONS"
+        );
+        assert_eq!(j_part["data"]["partial_collection"], true);
+        assert!(!j_part["data"]["incomplete_reasons"]
+            .as_array()
+            .expect("reasons")
+            .is_empty());
+
+        let cap_req = Request::builder()
+            .uri("/api/v1/deep-investigations/capabilities")
+            .header(header::AUTHORIZATION, "Bearer tok-diag")
+            .body(Body::empty())
+            .expect("req");
+        let (st_cap, _, j_cap) = read_json_body(app.oneshot(cap_req).await.expect("resp")).await;
+        assert_eq!(st_cap, StatusCode::OK);
+        let diag = &j_cap["data"][0]["diagnostics"];
+        assert_eq!(diag["status"], "ACTIVE");
+        assert_eq!(diag["partial_collection_total"], 1);
+        assert!(diag["request_success_total"].as_u64().expect("ok") >= 3);
+        let serialized_cap = j_cap.to_string();
+        assert!(!serialized_cap.contains("tok-diag"));
+        assert!(!serialized_cap.contains("diag.bsky.social"));
+
+        bsky_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mastodon_deep_investigations_api_capabilities_execution_and_diagnostics() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let masto_handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                let body = if line.contains("/api/v2/instance") {
+                    r#"{"domain":"mastodon.example"}"#
+                } else if line.contains("/api/v1/statuses/444/context") {
+                    r#"{"ancestors":[],"descendants":[{"id":"445","created_at":"2026-12-12T08:05:00Z","in_reply_to_id":"444","visibility":"public","content":"<p>Public reply</p>","account":{"id":"22","username":"replier","acct":"replier"}}]}"#
+                } else if line.contains("/api/v1/statuses/444") {
+                    r#"{"id":"444","created_at":"2026-12-12T08:00:00Z","visibility":"public","url":"https://mastodon.example/@apimasto/444","replies_count":1,"favourites_count":3,"reblogs_count":1,"content":"<p>Public Mastodon API status</p>","account":{"id":"21","username":"apimasto","acct":"apimasto"}}"#
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let _env = TempApiEnv::new("api-masto-deep");
+        let vault_cfg =
+            EvidenceStorageConfig::new(_env.vault_dir.to_string_lossy().as_ref(), 2 * 1024 * 1024)
+                .expect("vault cfg");
+        let vault = EvidenceVault::new(&vault_cfg).expect("vault");
+        let db_cfg = DatabaseConfig::from_url(&_env.db_url, None).expect("db");
+        let pool = DatabasePool::connect(
+            &db_cfg,
+            false,
+            StoragePoolConfig::for_backend(DatabaseBackend::Sqlite),
+        )
+        .await
+        .expect("pool");
+        pool.migrate().await.expect("migrate");
+
+        let c_ts = ts("2026-12-10T00:00:00Z");
+        let inv_a = InvestigatorIdentity::new(
+            InvestigatorId::new("inv-a-masto").expect("id"),
+            "analyst_masto",
+            None,
+            InvestigatorRole::Analyst,
+            true,
+        )
+        .expect("inv a");
+        let inv_b = InvestigatorIdentity::new(
+            InvestigatorId::new("inv-b-masto").expect("id"),
+            "analyst_masto_b",
+            None,
+            InvestigatorRole::Analyst,
+            true,
+        )
+        .expect("inv b");
+        InvestigatorRepository::create(&pool, &inv_a, c_ts)
+            .await
+            .expect("ins a");
+        InvestigatorRepository::create(&pool, &inv_b, c_ts)
+            .await
+            .expect("ins b");
+        let case_a = CaseIdentity::new(
+            CaseId::new("case-a").expect("id"),
+            "CASE-MASTO-A",
+            "Mastodon API Case",
+            inv_a.id().clone(),
+            CaseStatus::Open,
+            c_ts,
+        )
+        .expect("case a");
+        CaseRepository::create(&pool, &case_a)
+            .await
+            .expect("ins case");
+
+        let masto = anviksha_connectors::MastodonConnector::new_loopback_mock(
+            format!("http://{addr}"),
+            anviksha_connectors::HttpRequestConfig {
+                timeout: Duration::from_secs(2),
+                retry: anviksha_connectors::RetryPolicy::default(),
+                rate_limit: anviksha_connectors::RateLimitPolicy {
+                    min_interval: Duration::ZERO,
+                },
+                max_response_bytes: 512 * 1024,
+                user_agent: "anviksha-api-masto/0.1".to_owned(),
+            },
+            anviksha_connectors::MastodonCollectionBounds::default(),
+            Some("mastodon.example"),
+            &["mastodon.example"],
+            None,
+        )
+        .expect("masto mock");
+        let _ = masto.health_check().await.expect("hc");
+
+        let mut reg = ConnectorRegistry::new();
+        reg.register_deep(Arc::new(masto)).expect("reg deep");
+
+        let sec_cfg = ApiSecurityConfig::production_default();
+        let engine = Arc::new(InvestigationEngine::new(
+            pool.clone(),
+            vault,
+            Arc::new(reg),
+            PolicyEngine::new(sec_cfg.environment),
+            OutboundNetworkPolicy::public_internet_standard(),
+        ));
+        let mut auth = TestPrincipalAuthProvider::new();
+        auth.insert_token(
+            "tok-masto-a",
+            AccessContext::new(
+                AuthenticatedActor::from_identity(inv_a),
+                AuthenticationOutcome::Authenticated,
+                vec![CaseId::new("case-a").expect("ca")],
+                RequestOrigin::Api,
+                c_ts,
+            ),
+        );
+        auth.insert_token(
+            "tok-masto-b",
+            AccessContext::new(
+                AuthenticatedActor::from_identity(inv_b),
+                AuthenticationOutcome::Authenticated,
+                vec![CaseId::new("case-b").expect("cb")],
+                RequestOrigin::Api,
+                c_ts,
+            ),
+        );
+        let app =
+            build_router(ApiState::new(pool, engine, sec_cfg).with_auth_provider(Arc::new(auth)));
+
+        // 1. Capabilities endpoint lists `mastodon-public` and safe diagnostics.
+        let cap_req = Request::builder()
+            .uri("/api/v1/deep-investigations/capabilities")
+            .header(header::AUTHORIZATION, "Bearer tok-masto-a")
+            .body(Body::empty())
+            .expect("req");
+        let (st_cap, _, j_cap) =
+            read_json_body(app.clone().oneshot(cap_req).await.expect("r")).await;
+        assert_eq!(st_cap, StatusCode::OK);
+        assert_eq!(j_cap["data"][0]["connector_id"], "mastodon-public");
+        assert_eq!(j_cap["data"][0]["diagnostics"]["status"], "ACTIVE");
+
+        // 2. Cross-case execution rejected (`403 Forbidden`).
+        let cross_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/deep-investigations")
+            .header(header::AUTHORIZATION, "Bearer tok-masto-b")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "investigation_id": "inv-masto-cross",
+                    "capability": "public_comment_collection",
+                    "input_kind": "post_url",
+                    "input_value": "https://mastodon.example/@apimasto/444"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(cross_req).await.expect("r").status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Valid Mastodon Deep Search succeeds with verified SHA-256 evidence.
+        let ok_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/deep-investigations")
+            .header(header::AUTHORIZATION, "Bearer tok-masto-a")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "investigation_id": "inv-masto-api-1",
+                    "capability": "public_comment_collection",
+                    "input_kind": "post_url",
+                    "input_value": "https://mastodon.example/@apimasto/444"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        let (st_ok, _, j_ok) = read_json_body(app.oneshot(ok_req).await.expect("r")).await;
+        assert_eq!(st_ok, StatusCode::CREATED);
+        assert_eq!(j_ok["data"]["investigation"]["status"], "COMPLETED");
+        assert_eq!(j_ok["data"]["findings"][0]["source_id"], "mastodon-public");
+        assert_eq!(
+            j_ok["data"]["findings"][0]["evidence_sha256"]
+                .as_str()
+                .expect("sha")
+                .len(),
+            64
+        );
+
+        masto_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn reddit_deep_investigations_api_capabilities_execution_and_diagnostics() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv_handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                let body = if line.starts_with("POST /api/v1/access_token") {
+                    r#"{"access_token":"api-reddit-tok-secret","token_type":"bearer","expires_in":3600}"#
+                } else if line.contains("/comments/post7") {
+                    r#"[{"kind":"Listing","data":{"after":null,"children":[{"kind":"t3","data":{"id":"post7","author":"apired","subreddit_name_prefixed":"r/rust","title":"API Reddit Post","selftext":"Hello","permalink":"/r/rust/comments/post7/api_reddit/","created_utc":1700000100.0,"score":20,"num_comments":1}}]}},{"kind":"Listing","data":{"after":null,"children":[{"kind":"t1","data":{"id":"c7","link_id":"t3_post7","parent_id":"t3_post7","author":"commenter","body":"API comment","permalink":"/r/rust/comments/post7/api_reddit/c7/","created_utc":1700000200.0,"score":4}}]}}]"#
+                } else if line.contains("/r/rust/about") {
+                    r#"{"kind":"t5","data":{"id":"2qh3l","display_name":"rust","display_name_prefixed":"r/rust","title":"Rust","subscribers":1000,"subreddit_type":"public","created_utc":1359000000.0}}"#
+                } else if line.contains("/r/rust/new") {
+                    r#"{"kind":"Listing","data":{"after":null,"children":[{"kind":"t3","data":{"id":"sub1","author":"u1","subreddit_name_prefixed":"r/rust","title":"Sub Post","selftext":"Txt","permalink":"/r/rust/comments/sub1/t/","created_utc":1700000300.0,"score":5,"num_comments":0}}]}}"#
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let _env = TempApiEnv::new("api-reddit-deep");
+        let vault_cfg =
+            EvidenceStorageConfig::new(_env.vault_dir.to_string_lossy().as_ref(), 2 * 1024 * 1024)
+                .expect("vault cfg");
+        let vault = EvidenceVault::new(&vault_cfg).expect("vault");
+        let db_cfg = DatabaseConfig::from_url(&_env.db_url, None).expect("db");
+        let pool = DatabasePool::connect(
+            &db_cfg,
+            false,
+            StoragePoolConfig::for_backend(DatabaseBackend::Sqlite),
+        )
+        .await
+        .expect("pool");
+        pool.migrate().await.expect("migrate");
+
+        let c_ts = ts("2026-12-10T00:00:00Z");
+        let inv_a = InvestigatorIdentity::new(
+            InvestigatorId::new("inv-a-red").expect("id"),
+            "analyst_red",
+            None,
+            InvestigatorRole::Analyst,
+            true,
+        )
+        .expect("inv a");
+        let inv_b = InvestigatorIdentity::new(
+            InvestigatorId::new("inv-b-red").expect("id"),
+            "analyst_red_b",
+            None,
+            InvestigatorRole::Analyst,
+            true,
+        )
+        .expect("inv b");
+        InvestigatorRepository::create(&pool, &inv_a, c_ts)
+            .await
+            .expect("ins a");
+        InvestigatorRepository::create(&pool, &inv_b, c_ts)
+            .await
+            .expect("ins b");
+        let case_a = CaseIdentity::new(
+            CaseId::new("case-a").expect("id"),
+            "CASE-RED-A",
+            "Reddit API Case",
+            inv_a.id().clone(),
+            CaseStatus::Open,
+            c_ts,
+        )
+        .expect("case a");
+        CaseRepository::create(&pool, &case_a)
+            .await
+            .expect("ins case");
+
+        let reddit = anviksha_connectors::RedditConnector::new_loopback_mock(
+            format!("http://{addr}/api/v1/access_token"),
+            format!("http://{addr}"),
+            anviksha_connectors::HttpRequestConfig {
+                timeout: Duration::from_secs(2),
+                retry: anviksha_connectors::RetryPolicy::default(),
+                rate_limit: anviksha_connectors::RateLimitPolicy {
+                    min_interval: Duration::ZERO,
+                },
+                max_response_bytes: 512 * 1024,
+                user_agent: "anviksha-api-reddit/0.1".to_owned(),
+            },
+            anviksha_connectors::RedditCollectionBounds::default(),
+            true,
+            Some(anviksha_config::SecretString::new("api-red-cid-99").expect("cid")),
+            Some(anviksha_config::SecretString::new("api-red-csec-99").expect("csec")),
+            Some("linux:anviksha-api:0.1 (by /u/api)"),
+        )
+        .expect("reddit mock");
+
+        let mut registry = ConnectorRegistry::new();
+        registry
+            .register_deep(Arc::new(reddit))
+            .expect("register reddit");
+
+        let sec_cfg = ApiSecurityConfig::production_default();
+        let engine = Arc::new(InvestigationEngine::new(
+            pool.clone(),
+            vault,
+            Arc::new(registry),
+            PolicyEngine::new(sec_cfg.environment),
+            anviksha_engine::OutboundNetworkPolicy::public_internet_standard(),
+        ));
+
+        let mut auth = TestPrincipalAuthProvider::new();
+        auth.insert_token(
+            "tok-red-a",
+            AccessContext::new(
+                AuthenticatedActor::from_identity(inv_a),
+                AuthenticationOutcome::Authenticated,
+                vec![CaseId::new("case-a").expect("ca")],
+                RequestOrigin::Api,
+                c_ts,
+            ),
+        );
+        auth.insert_token(
+            "tok-red-b",
+            AccessContext::new(
+                AuthenticatedActor::from_identity(inv_b),
+                AuthenticationOutcome::Authenticated,
+                vec![CaseId::new("case-b").expect("cb")],
+                RequestOrigin::Api,
+                c_ts,
+            ),
+        );
+
+        let app =
+            build_router(ApiState::new(pool, engine, sec_cfg).with_auth_provider(Arc::new(auth)));
+
+        // 1. Capabilities endpoint lists reddit-public with zero secrets leaked.
+        let cap_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/deep-investigations/capabilities")
+            .header(header::AUTHORIZATION, "Bearer tok-red-a")
+            .body(Body::empty())
+            .expect("req");
+        let (st_cap, _, j_cap) =
+            read_json_body(app.clone().oneshot(cap_req).await.expect("r")).await;
+        assert_eq!(st_cap, StatusCode::OK);
+        let j_cap_str = j_cap.to_string();
+        assert!(j_cap_str.contains("reddit-public"));
+        assert!(!j_cap_str.contains("api-red-cid-99"));
+        assert!(!j_cap_str.contains("api-red-csec-99"));
+
+        // 2. Cross-case caller is denied cleanly (HTTP 403).
+        let cross_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/deep-investigations")
+            .header(header::AUTHORIZATION, "Bearer tok-red-b")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "investigation_id": "inv-red-deny",
+                    "capability": "public_post_discovery",
+                    "input_kind": "profile_url",
+                    "input_value": "https://www.reddit.com/r/rust"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(cross_req).await.expect("r").status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Valid Reddit post URL and subreddit URL deep investigations succeed with SHA-256.
+        let ok_post_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/deep-investigations")
+            .header(header::AUTHORIZATION, "Bearer tok-red-a")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "investigation_id": "inv-red-api-post",
+                    "capability": "public_comment_collection",
+                    "input_kind": "post_url",
+                    "input_value": "https://www.reddit.com/r/rust/comments/post7/api_reddit/"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        let (st_post, _, j_post) =
+            read_json_body(app.clone().oneshot(ok_post_req).await.expect("r")).await;
+        assert_eq!(st_post, StatusCode::CREATED);
+        assert_eq!(j_post["data"]["findings"][0]["source_id"], "reddit-public");
+        assert_eq!(
+            j_post["data"]["findings"][0]["evidence_sha256"]
+                .as_str()
+                .expect("sha")
+                .len(),
+            64
+        );
+
+        let ok_sub_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/deep-investigations")
+            .header(header::AUTHORIZATION, "Bearer tok-red-a")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "investigation_id": "inv-red-api-sub",
+                    "capability": "public_post_discovery",
+                    "input_kind": "profile_url",
+                    "input_value": "https://www.reddit.com/r/rust"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        let (st_sub, _, j_sub) = read_json_body(app.oneshot(ok_sub_req).await.expect("r")).await;
+        assert_eq!(st_sub, StatusCode::CREATED);
+        assert_eq!(j_sub["data"]["findings"][0]["source_id"], "reddit-public");
+
+        srv_handle.abort();
     }
 }

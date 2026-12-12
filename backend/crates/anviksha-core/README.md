@@ -14,6 +14,7 @@ Canonical domain and evidentiary foundation crate for **ANVIKSHA (अन्व�
 - **Epistemic Semantics (`epistemic`):** `FindingStatus` (`VERIFIED`, `OBSERVED`, `NOT_FOUND`, `RESTRICTED`, `UNAVAILABLE`), `ConfidenceAssessment`, `ConfidenceLevel`, `SeverityLevel`, `DataOrigin`, and `EvidenceClassification` (`PublicOsint` vs. `AuthorizedPrivate`).
 - **Evidence & Source Metadata (`evidence`):** `SourceReference`, `SourceLocator`, `EvidenceReference`, `EvidenceCaptureState`, and `CollectionMetadata`.
 - **Finding Aggregate (`finding`):** `Finding`, `FindingSpec`, `FindingType`, `FindingPayload`, `FindingAttribute`, and `AttributeValue`.
+- **Deep Search & Historical Models (`deep_search`):** `PublicPost`, `PublicComment`, `PublicEngagement`, `PublicMediaReference`, `PublicProfileActivity`, `HistoricalActivity`, `ContentRevision`, `CollectionSnapshot`, `HistoricalIntegrityState`, and `compare_post_revisions`. All models support Serde serialization/deserialization while enforcing provenance, separate source vs. collection timestamps, and strict separation between confirmed deletion and unconfirmed absence (`NoLongerVisible` / `FirstDetectedMissing`).
 - **Errors (`error`):** `CoreError` and `CoreResult<T>`.
 
 ## How Other Crates Should Use These Types

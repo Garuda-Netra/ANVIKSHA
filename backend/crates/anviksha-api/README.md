@@ -52,6 +52,8 @@ Versioned Axum REST API foundation for **ANVIKSHA (अन्वीक्षा)*
 | `GET` | `/api/v1/cases` | Bearer | `CASE_VIEW` (filtered per case) | `200`, `401` |
 | `GET` | `/api/v1/cases/{case_id}` | Bearer | `CASE_VIEW` (case-scoped) | `200`, `400`, `401`, `403`, `404` |
 | `POST` | `/api/v1/cases/{case_id}/investigations` | Bearer | `INVESTIGATION_MANAGE` (case-scoped) | `201`, `400`, `401`, `403`, `404`, `413` |
+| `GET` | `/api/v1/deep-investigations/capabilities` | Bearer | Authenticated principal | `200`, `401` (includes safe connector `diagnostics`: status, reachability, success/failure/429/timeout/partial counters, capability note) |
+| `POST` | `/api/v1/cases/{case_id}/deep-investigations` | Bearer | `INVESTIGATION_MANAGE` (case-scoped) | `201`, `400`, `401`, `403`, `404`, `501` (surfaces `partial_collection` & `incomplete_reasons`) |
 | `GET` | `/api/v1/cases/{case_id}/investigations` | Bearer | `INVESTIGATION_VIEW` (case-scoped) | `200`, `401`, `403`, `404` |
 | `GET` | `/api/v1/cases/{case_id}/investigations/{investigation_id}` | Bearer | `INVESTIGATION_VIEW`, `FINDING_VIEW` | `200`, `401`, `403`, `404` |
 | `GET` | `/api/v1/cases/{case_id}/findings` | Bearer | `FINDING_VIEW` (case-scoped) | `200`, `401`, `403`, `404` |
@@ -68,7 +70,8 @@ Run authentication and API tests in WSL2 Ubuntu (`/mnt/d/ANVIKSHA/backend`):
 cargo test -p anviksha-api
 ```
 
-Tests use ephemeral `ring` Ed25519 keys, in-memory `MockJwksSource`, and temporary SQLite databases (no live IdP or external OSINT calls).
+Tests use ephemeral `ring` Ed25519 keys, in-memory `MockJwksSource`, loopback mock Bluesky XRPC, Mastodon REST, and Reddit OAuth2 servers, and temporary SQLite databases (no live IdP or external OSINT calls).
+Note that `POST /api/v1/cases/{case_id}/investigations` explicitly rejects `mode = "deep_search"` (`400 DEEP_SEARCH_ROUTE_REQUIRED`) so callers use the capability-checked `POST /api/v1/cases/{case_id}/deep-investigations` endpoint, which routes compatible targets across `BlueskyConnector`, `MastodonConnector` (using `ANVIKSHA_MASTODON_INSTANCE` / `ANVIKSHA_MASTODON_ALLOWED_INSTANCES`), `RedditConnector` (requiring `ANVIKSHA_REDDIT_ENABLED=true`, `ANVIKSHA_REDDIT_CLIENT_ID`, `ANVIKSHA_REDDIT_CLIENT_SECRET`, and `ANVIKSHA_REDDIT_USER_AGENT`), and `EvidenceImportConnector`.
 
 **Known Limitations:**
 - Audit events are append-oriented in `audit_events`; cryptographic audit hash-chaining is not yet implemented.

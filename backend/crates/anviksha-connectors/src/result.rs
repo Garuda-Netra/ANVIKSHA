@@ -1,10 +1,10 @@
 //! Normalized connector results preserving provenance, timestamps, and explicit gaps.
 
 use anviksha_core::{
-    CollectionMetadata, ConfidenceAssessment, CoreResult, DataOrigin, EvidenceClassification,
-    EvidenceId, EvidenceReference, Finding, FindingId, FindingPayload, FindingSpec, FindingStatus,
-    FindingType, SeverityLevel, Sha256Digest, SourceId, SourceLocator, SourceReference,
-    SourceTimestamp, Timestamp,
+    CollectionMetadata, CollectionSnapshot, ConfidenceAssessment, CoreResult, DataOrigin,
+    EvidenceClassification, EvidenceId, EvidenceReference, Finding, FindingId, FindingPayload,
+    FindingSpec, FindingStatus, FindingType, HistoricalActivity, SeverityLevel, Sha256Digest,
+    SourceId, SourceLocator, SourceReference, SourceTimestamp, Timestamp,
 };
 use anviksha_evidence::OriginalFilename;
 
@@ -69,6 +69,8 @@ pub enum NormalizedPayload {
         data_origin: DataOrigin,
         notes: Option<String>,
     },
+    DeepSnapshot(CollectionSnapshot),
+    Historical(HistoricalActivity),
     Absent {
         query_target: String,
     },
@@ -115,7 +117,9 @@ impl NormalizedResult {
             NormalizedPayload::Profile(_)
             | NormalizedPayload::Post(_)
             | NormalizedPayload::Infrastructure(_)
-            | NormalizedPayload::EvidenceRecord { .. } => FindingPayload::Present {
+            | NormalizedPayload::EvidenceRecord { .. }
+            | NormalizedPayload::DeepSnapshot(_)
+            | NormalizedPayload::Historical(_) => FindingPayload::Present {
                 summary: summary_text,
                 attributes: Vec::new(),
             },

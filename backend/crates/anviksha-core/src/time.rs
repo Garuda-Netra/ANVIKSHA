@@ -6,13 +6,30 @@
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Deserializer, Serialize};
+
 use crate::error::{CoreError, CoreResult};
 
 /// Validated UTC timestamp represented as seconds and nanoseconds since the Unix epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Timestamp {
     unix_secs: i64,
     nanos: u32,
+}
+
+impl<'de> Deserialize<'de> for Timestamp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawTs {
+            unix_secs: i64,
+            nanos: u32,
+        }
+        let raw = RawTs::deserialize(deserializer)?;
+        Self::from_unix(raw.unix_secs, raw.nanos).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Timestamp {
@@ -120,7 +137,7 @@ impl fmt::Display for Timestamp {
 }
 
 /// Timezone context preserved alongside an observed source timestamp.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimezoneInfo {
     /// Explicitly reported as UTC.
     Utc,
@@ -164,7 +181,7 @@ impl TimezoneInfo {
 }
 
 /// Reason a source timestamp could not be determined.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimestampUnavailableReason {
     /// Platform or record does not expose a timestamp publicly.
     NotExposedBySource,
@@ -175,7 +192,7 @@ pub enum TimestampUnavailableReason {
 }
 
 /// Explicit representation of an original source timestamp when available.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceTimestamp {
     /// Original timestamp observed from the source.
     Available {

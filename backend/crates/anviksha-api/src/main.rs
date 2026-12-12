@@ -12,7 +12,11 @@ use anviksha_api::{
     build_router, crate_descriptor, ApiSecurityConfig, ApiState, OidcJwtAuthenticator,
 };
 use anviksha_config::{load_from_process_env, AppEnvironment};
-use anviksha_connectors::ConnectorRegistry;
+use anviksha_connectors::{
+    BlueskyCollectionBounds, BlueskyConnector, ConnectorRegistry, EvidenceImportConnector,
+    GitHubConnector, HttpRequestConfig, MastodonCollectionBounds, MastodonConnector, NvdConnector,
+    RedditCollectionBounds, RedditConnector, DEFAULT_GITHUB_API_BASE, DEFAULT_NVD_API_BASE,
+};
 use anviksha_engine::{InvestigationEngine, OutboundNetworkPolicy};
 use anviksha_evidence::EvidenceVault;
 use anviksha_security::PolicyEngine;
@@ -57,7 +61,84 @@ async fn main() {
         }
     };
 
-    let registry = Arc::new(ConnectorRegistry::new());
+    let mut registry = ConnectorRegistry::new();
+    match EvidenceImportConnector::new(pool.clone()) {
+        Ok(ev_conn) => {
+            if let Err(err) = registry.register_deep(Arc::new(ev_conn)) {
+                emit_stderr(&format!("anvikshad connector registration warning: {err}"));
+            }
+        }
+        Err(err) => emit_stderr(&format!("anvikshad evidence-import init warning: {err}")),
+    }
+    match BlueskyConnector::new(
+        HttpRequestConfig::default(),
+        cfg.proxy.as_ref(),
+        BlueskyCollectionBounds::default(),
+    ) {
+        Ok(bsky_conn) => {
+            if let Err(err) = registry.register_deep(Arc::new(bsky_conn)) {
+                emit_stderr(&format!("anvikshad bluesky registration warning: {err}"));
+            }
+        }
+        Err(err) => emit_stderr(&format!("anvikshad bluesky init warning: {err}")),
+    }
+    match MastodonConnector::new(
+        HttpRequestConfig::default(),
+        cfg.proxy.as_ref(),
+        MastodonCollectionBounds::default(),
+        cfg.mastodon.as_ref(),
+        cfg.credentials.mastodon_access_token.clone(),
+    ) {
+        Ok(masto_conn) => {
+            if let Err(err) = registry.register_deep(Arc::new(masto_conn)) {
+                emit_stderr(&format!("anvikshad mastodon registration warning: {err}"));
+            }
+        }
+        Err(err) => emit_stderr(&format!("anvikshad mastodon init warning: {err}")),
+    }
+    match RedditConnector::new(
+        HttpRequestConfig::default(),
+        cfg.proxy.as_ref(),
+        RedditCollectionBounds::default(),
+        cfg.reddit.as_ref(),
+        cfg.credentials.reddit_client_id.clone(),
+        cfg.credentials.reddit_client_secret.clone(),
+    ) {
+        Ok(reddit_conn) => {
+            if let Err(err) = registry.register_deep(Arc::new(reddit_conn)) {
+                emit_stderr(&format!("anvikshad reddit registration warning: {err}"));
+            }
+        }
+        Err(err) => emit_stderr(&format!("anvikshad reddit init warning: {err}")),
+    }
+    match GitHubConnector::new(
+        DEFAULT_GITHUB_API_BASE,
+        HttpRequestConfig::default(),
+        cfg.proxy.as_ref(),
+        cfg.credentials.github_token.clone(),
+    ) {
+        Ok(gh_conn) => {
+            if let Err(err) = registry.register(Arc::new(gh_conn)) {
+                emit_stderr(&format!("anvikshad github registration warning: {err}"));
+            }
+        }
+        Err(err) => emit_stderr(&format!("anvikshad github init warning: {err}")),
+    }
+    match NvdConnector::new(
+        DEFAULT_NVD_API_BASE,
+        HttpRequestConfig::default(),
+        cfg.proxy.as_ref(),
+        cfg.credentials.nvd_api_key.clone(),
+        false,
+    ) {
+        Ok(nvd_conn) => {
+            if let Err(err) = registry.register(Arc::new(nvd_conn)) {
+                emit_stderr(&format!("anvikshad nvd registration warning: {err}"));
+            }
+        }
+        Err(err) => emit_stderr(&format!("anvikshad nvd init warning: {err}")),
+    }
+    let registry = Arc::new(registry);
     let network_policy = match cfg.app.environment {
         AppEnvironment::Production => OutboundNetworkPolicy::public_internet_strict(),
         _ => OutboundNetworkPolicy::public_internet_standard(),

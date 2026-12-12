@@ -168,6 +168,9 @@ impl EvidenceVault {
         let _ = custody_meta.insert("sha256", sha256.as_str());
         let _ = custody_meta.insert("byte_len", &byte_len.to_string());
         let _ = custody_meta.insert("original_filename", spec.original_filename.as_str());
+        if let Some(ref notes) = spec.notes {
+            let _ = custody_meta.insert("collection_notes", notes);
+        }
 
         let created_event = CustodyEvent::try_new(CustodyEventSpec {
             event_id: custody_event_id,

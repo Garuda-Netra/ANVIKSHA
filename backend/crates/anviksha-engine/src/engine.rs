@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use anviksha_connectors::{
     authorize_connector_execution, Connector, ConnectorError, ConnectorExecutionContext,
-    ConnectorRegistry, ConnectorSearchOutcome, ConnectorStatus, NormalizedPayload,
-    NormalizedResult,
+    ConnectorRegistry, ConnectorSearchOutcome, ConnectorStatus, DeepSearchConnector,
+    NormalizedPayload, NormalizedResult,
 };
 use anviksha_core::{
     CollectionMetadata, EvidenceCaptureState, EvidenceId, EvidenceReference, Finding, FindingId,
-    FindingPayload, FindingSpec, InvestigationIdentity, InvestigationStatus, SourceId,
-    SourceTimestamp, Timestamp,
+    FindingPayload, FindingSpec, InvestigationIdentity, InvestigationMode, InvestigationStatus,
+    SourceId, SourceTimestamp, Timestamp,
 };
 use anviksha_evidence::{
     CollectionMethod, CustodyEventId, CustodyLedger, EmptyPayloadPolicy, EvidenceIngestionSpec,
@@ -31,7 +31,7 @@ use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::error::{EngineError, EngineResult};
-use crate::request::InvestigationRequest;
+use crate::request::{DeepInvestigationRequest, InvestigationRequest};
 use crate::ssrf::{validate_search_input_network_policy, OutboundNetworkPolicy};
 
 /// Execution outcome for an individual connector within an investigation run.
@@ -51,13 +51,15 @@ pub struct ConnectorExecutionReport {
     pub state: ConnectorRunState,
 }
 
-/// Complete structured response returned by `InvestigationEngine::execute`.
+/// Complete structured response returned by `InvestigationEngine::execute` or `execute_deep`.
 #[derive(Debug, Clone)]
 pub struct InvestigationOutcome {
     pub investigation: InvestigationIdentity,
     pub connector_reports: Vec<ConnectorExecutionReport>,
     pub skipped_connectors: Vec<(SourceId, ConnectorStatus)>,
     pub findings: Vec<Finding>,
+    pub partial_collection: bool,
+    pub incomplete_reasons: Vec<String>,
 }
 
 /// Shared orchestration engine coordinating security, storage, evidence, and connectors.
@@ -84,6 +86,16 @@ impl InvestigationEngine {
             policy,
             network_policy,
         }
+    }
+
+    /// Lists registered Deep Search connectors and their declared capabilities from the engine registry.
+    pub fn deep_capabilities_listing(&self) -> Vec<anviksha_connectors::DeepConnectorListing> {
+        self.registry.list_deep()
+    }
+
+    /// Lists non-secret operational diagnostics for all registered connectors.
+    pub fn connector_diagnostics_listing(&self) -> Vec<anviksha_connectors::ConnectorDiagnostics> {
+        self.registry.list_diagnostics()
     }
 
     /// Executes an investigation end-to-end with authorization, case isolation,
@@ -323,11 +335,285 @@ impl InvestigationEngine {
             return Err(EngineError::Cancelled);
         }
 
+        let partial_collection = any_connector_failed
+            || any_restricted_or_unavailable_finding
+            || !skipped_connectors.is_empty();
+
         Ok(InvestigationOutcome {
             investigation,
             connector_reports,
             skipped_connectors,
             findings,
+            partial_collection,
+            incomplete_reasons: Vec::new(),
+        })
+    }
+
+    /// Executes a capability-checked Deep Search investigation without silent downgrades.
+    pub async fn execute_deep(
+        &self,
+        access_ctx: Option<&AccessContext>,
+        ledger: &mut CustodyLedger,
+        request: DeepInvestigationRequest,
+    ) -> EngineResult<InvestigationOutcome> {
+        request.validate()?;
+
+        self.policy
+            .enforce(
+                access_ctx,
+                &AuthorizationRequest::for_case(
+                    Permission::InvestigationManage,
+                    request.case_id.clone(),
+                ),
+            )
+            .map_err(EngineError::AuthorizationDenied)?;
+
+        let ctx_ref = access_ctx.ok_or(EngineError::AuthorizationDenied(
+            anviksha_security::SecurityError::MissingAccessContext,
+        ))?;
+
+        if ctx_ref.actor().id() != &request.investigator_id {
+            return Err(EngineError::InvalidRequest {
+                field: "investigator_id",
+                reason: "request investigator_id does not match authenticated AccessContext actor",
+            });
+        }
+
+        authorize_connector_execution(&self.policy, access_ctx, &request.case_id)
+            .map_err(EngineError::ConnectorFailed)?;
+
+        validate_search_input_network_policy(
+            &request.query.target,
+            self.network_policy,
+            request.allow_private_network_targets,
+        )
+        .await?;
+
+        let (selected, skipped_connectors) = self.select_deep_connectors(&request);
+        if selected.is_empty() && skipped_connectors.is_empty() {
+            return Err(EngineError::UnsupportedCapability {
+                capability: request.query.capability.as_str(),
+                reason: "no registered Deep Search connector declares support for this capability and target kind; refusing to downgrade to Normal Search".to_owned(),
+            });
+        }
+
+        let started_at = Timestamp::now_utc().map_err(EngineError::DomainViolation)?;
+        let start_audit = build_engine_audit_event(
+            &format!(
+                "{}-deep-start",
+                bounded_prefix(request.investigation_id.as_str(), 90)
+            ),
+            ctx_ref,
+            AuditAction::InvestigationRequested,
+            request.investigation_id.as_str(),
+            &request.case_id,
+            AuditDecision::Allowed,
+            started_at,
+            "deep investigation execution authorized",
+            request.origin,
+            &[
+                ("mode", InvestigationMode::DeepSearch.as_str()),
+                ("capability", request.query.capability.as_str()),
+            ],
+        )?;
+        AuditRepository::append(&self.pool, &start_audit)
+            .await
+            .map_err(EngineError::StorageFailed)?;
+
+        let mut investigation = InvestigationIdentity::new(
+            request.investigation_id.clone(),
+            request.case_id.clone(),
+            InvestigationMode::DeepSearch,
+            request.investigator_id.clone(),
+            started_at,
+        );
+        InvestigationRepository::create(&self.pool, &investigation)
+            .await
+            .map_err(EngineError::StorageFailed)?;
+
+        investigation
+            .transition_status(InvestigationStatus::Running)
+            .map_err(EngineError::DomainViolation)?;
+        InvestigationRepository::update_status(
+            &self.pool,
+            investigation.id(),
+            InvestigationStatus::Running,
+        )
+        .await
+        .map_err(EngineError::StorageFailed)?;
+
+        let conn_exec_ctx = ConnectorExecutionContext {
+            case_id: request.case_id.clone(),
+            investigator_id: request.investigator_id.clone(),
+            collected_at: started_at,
+            request_origin: request.origin,
+            cancel: request.cancel.clone(),
+        };
+
+        let mut raw_outcomes =
+            run_deep_connectors_bounded(selected, &conn_exec_ctx, &request).await;
+        raw_outcomes.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let shim_req = InvestigationRequest {
+            investigation_id: request.investigation_id.clone(),
+            case_id: request.case_id.clone(),
+            investigator_id: request.investigator_id.clone(),
+            input: request.query.target.clone(),
+            scope: crate::request::InvestigationScope {
+                mode: InvestigationMode::DeepSearch,
+                allowed_connectors: request.allowed_connectors.clone(),
+                allow_private_network_targets: request.allow_private_network_targets,
+            },
+            limits: request.limits,
+            origin: request.origin,
+            cancel: request.cancel.clone(),
+        };
+
+        let mut connector_reports = Vec::with_capacity(raw_outcomes.len());
+        let mut findings = Vec::new();
+        let mut any_connector_failed = false;
+        let mut any_connector_succeeded = false;
+        let mut any_cancelled = is_cancelled(request.cancel.as_ref());
+        let mut any_restricted_or_unavailable = false;
+        let mut any_partial_snapshot = false;
+        let mut incomplete_reasons: Vec<String> = Vec::new();
+        let mut seq: usize = 0;
+
+        for (connector_id, dispatch_status, task_result) in raw_outcomes {
+            match task_result {
+                ConnectorTaskResult::Ok(outcome) => {
+                    any_connector_succeeded = true;
+                    let result_count = outcome.results.len();
+                    for norm in outcome.results {
+                        seq += 1;
+                        if let NormalizedPayload::DeepSnapshot(ref snap) = norm.payload {
+                            if let Some(ref comp) = snap.completeness {
+                                if !comp.completed {
+                                    any_partial_snapshot = true;
+                                    let reason =
+                                        comp.incomplete_reason.clone().unwrap_or_else(|| {
+                                            "incomplete Deep Search snapshot".to_owned()
+                                        });
+                                    if !incomplete_reasons.contains(&reason) {
+                                        incomplete_reasons.push(reason);
+                                    }
+                                }
+                            }
+                        }
+                        let finding = self
+                            .persist_normalized_result(&shim_req, ledger, norm, seq)
+                            .await?;
+                        if matches!(
+                            finding.status(),
+                            anviksha_core::FindingStatus::Restricted
+                                | anviksha_core::FindingStatus::Unavailable
+                        ) {
+                            any_restricted_or_unavailable = true;
+                        }
+                        findings.push(finding);
+                    }
+                    connector_reports.push(ConnectorExecutionReport {
+                        connector_id,
+                        status_at_dispatch: dispatch_status,
+                        state: ConnectorRunState::Succeeded { result_count },
+                    });
+                }
+                ConnectorTaskResult::Err(err) => {
+                    any_connector_failed = true;
+                    connector_reports.push(ConnectorExecutionReport {
+                        connector_id,
+                        status_at_dispatch: dispatch_status,
+                        state: ConnectorRunState::Failed {
+                            error: err.to_string(),
+                        },
+                    });
+                }
+                ConnectorTaskResult::TimedOut => {
+                    any_connector_failed = true;
+                    connector_reports.push(ConnectorExecutionReport {
+                        connector_id,
+                        status_at_dispatch: dispatch_status,
+                        state: ConnectorRunState::TimedOut,
+                    });
+                }
+                ConnectorTaskResult::Cancelled => {
+                    any_cancelled = true;
+                    connector_reports.push(ConnectorExecutionReport {
+                        connector_id,
+                        status_at_dispatch: dispatch_status,
+                        state: ConnectorRunState::Cancelled,
+                    });
+                }
+            }
+        }
+
+        let final_status = if any_cancelled {
+            InvestigationStatus::Cancelled
+        } else if any_connector_failed && !any_connector_succeeded {
+            InvestigationStatus::Failed
+        } else if any_connector_failed
+            || any_restricted_or_unavailable
+            || any_partial_snapshot
+            || !skipped_connectors.is_empty()
+        {
+            InvestigationStatus::CompletedWithRestrictions
+        } else {
+            InvestigationStatus::Completed
+        };
+
+        investigation
+            .transition_status(final_status)
+            .map_err(EngineError::DomainViolation)?;
+        InvestigationRepository::update_status(&self.pool, investigation.id(), final_status)
+            .await
+            .map_err(EngineError::StorageFailed)?;
+
+        let finished_at = Timestamp::now_utc().map_err(EngineError::DomainViolation)?;
+        let finish_audit = build_engine_audit_event(
+            &format!(
+                "{}-deep-finish",
+                bounded_prefix(request.investigation_id.as_str(), 90)
+            ),
+            ctx_ref,
+            AuditAction::AuthorizationCheck,
+            request.investigation_id.as_str(),
+            &request.case_id,
+            AuditDecision::Allowed,
+            finished_at,
+            "deep investigation execution finished",
+            request.origin,
+            &[
+                ("final_status", final_status.as_str()),
+                (
+                    "partial_collection",
+                    if any_partial_snapshot {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                ),
+            ],
+        )?;
+        AuditRepository::append(&self.pool, &finish_audit)
+            .await
+            .map_err(EngineError::StorageFailed)?;
+
+        if any_cancelled {
+            return Err(EngineError::Cancelled);
+        }
+
+        let partial_collection = any_partial_snapshot
+            || any_connector_failed
+            || any_restricted_or_unavailable
+            || !skipped_connectors.is_empty();
+
+        Ok(InvestigationOutcome {
+            investigation,
+            connector_reports,
+            skipped_connectors,
+            findings,
+            partial_collection,
+            incomplete_reasons,
         })
     }
 
@@ -405,6 +691,42 @@ impl InvestigationEngine {
         (selected, skipped)
     }
 
+    fn select_deep_connectors(
+        &self,
+        request: &DeepInvestigationRequest,
+    ) -> (
+        Vec<Arc<dyn DeepSearchConnector>>,
+        Vec<(SourceId, ConnectorStatus)>,
+    ) {
+        let candidates = self
+            .registry
+            .matching_deep_capability(request.query.capability, request.query.target.kind());
+        let mut selected = Vec::new();
+        let mut skipped = Vec::new();
+
+        for conn in candidates {
+            if !conn.accepts_target(&request.query.target) {
+                continue;
+            }
+            let cid = conn.metadata().id.clone();
+            if let Some(ref allowed) = request.allowed_connectors {
+                if !allowed.contains(&cid) {
+                    continue;
+                }
+            }
+            let status = conn.status();
+            if !status.can_execute() {
+                skipped.push((cid, status));
+                continue;
+            }
+            if selected.len() < request.limits.max_connectors {
+                selected.push(conn);
+            }
+        }
+
+        (selected, skipped)
+    }
+
     async fn persist_normalized_result(
         &self,
         request: &InvestigationRequest,
@@ -450,6 +772,7 @@ impl InvestigationEngine {
                     norm.connector_id.as_str()
                 ))
                 .map_err(EngineError::EvidenceFailed)?;
+                let completeness_notes = build_evidence_completeness_notes(&norm.payload);
 
                 let prov = self
                     .vault
@@ -465,10 +788,12 @@ impl InvestigationEngine {
                             collected_at: norm.collected_at,
                             source_timestamp: norm.source_timestamp.clone(),
                             collector_id: request.investigator_id.clone(),
-                            collection_method: CollectionMethod::HttpCapture,
+                            collection_method: map_data_origin_to_collection_method(
+                                norm.source.data_origin(),
+                            ),
                             origin: map_data_origin_to_vault(norm.source.data_origin()),
                             parent_evidence_id: None,
-                            notes: None,
+                            notes: completeness_notes,
                         },
                         Cursor::new(snapshot.as_bytes()),
                         EmptyPayloadPolicy::Reject,
@@ -624,6 +949,95 @@ async fn run_connectors_bounded(
     collected
 }
 
+async fn run_deep_connectors_bounded(
+    connectors: Vec<Arc<dyn DeepSearchConnector>>,
+    ctx: &ConnectorExecutionContext,
+    request: &DeepInvestigationRequest,
+) -> Vec<(SourceId, ConnectorStatus, ConnectorTaskResult)> {
+    let sem = Arc::new(Semaphore::new(request.limits.max_concurrency));
+    let mut join_set = JoinSet::new();
+
+    for conn in connectors {
+        let sem = Arc::clone(&sem);
+        let ctx_cloned = ctx.clone();
+        let query_cloned = request.query.clone();
+        let per_timeout = request.limits.per_connector_timeout;
+        let cancel_rx = request.cancel.clone();
+
+        join_set.spawn(async move {
+            let cid = conn.metadata().id.clone();
+            let dispatch_status = conn.status();
+
+            if is_cancelled(cancel_rx.as_ref()) {
+                return (cid, dispatch_status, ConnectorTaskResult::Cancelled);
+            }
+
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (
+                    cid,
+                    dispatch_status,
+                    ConnectorTaskResult::Err(ConnectorError::ProviderUnavailable {
+                        connector_id: conn.metadata().id.clone(),
+                        reason: "concurrency semaphore closed",
+                    }),
+                );
+            };
+
+            let outcome = match cancel_rx {
+                Some(mut rx) => {
+                    tokio::select! {
+                        res = tokio::time::timeout(per_timeout, conn.collect_deep(&ctx_cloned, &query_cloned)) => {
+                            match res {
+                                Ok(Ok(deep_out)) => ConnectorTaskResult::Ok(ConnectorSearchOutcome {
+                                    connector_id: deep_out.connector_id,
+                                    connector_status: deep_out.connector_status,
+                                    results: deep_out.normalized_results,
+                                    notes: deep_out.notes,
+                                }),
+                                Ok(Err(e)) => {
+                                    if matches!(&e, ConnectorError::ProviderUnavailable { reason, .. } if reason.contains("cancelled")) {
+                                        ConnectorTaskResult::Cancelled
+                                    } else {
+                                        ConnectorTaskResult::Err(e)
+                                    }
+                                }
+                                Err(_) => ConnectorTaskResult::TimedOut,
+                            }
+                        }
+                        _ = wait_until_cancelled(&mut rx) => ConnectorTaskResult::Cancelled,
+                    }
+                }
+                None => {
+                    match tokio::time::timeout(per_timeout, conn.collect_deep(&ctx_cloned, &query_cloned)).await {
+                        Ok(Ok(deep_out)) => ConnectorTaskResult::Ok(ConnectorSearchOutcome {
+                            connector_id: deep_out.connector_id,
+                            connector_status: deep_out.connector_status,
+                            results: deep_out.normalized_results,
+                            notes: deep_out.notes,
+                        }),
+                        Ok(Err(e)) => ConnectorTaskResult::Err(e),
+                        Err(_) => ConnectorTaskResult::TimedOut,
+                    }
+                }
+            };
+
+            (cid, dispatch_status, outcome)
+        });
+    }
+
+    let mut collected = Vec::new();
+    let collect_fut = async {
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(item) = joined {
+                collected.push(item);
+            }
+        }
+    };
+
+    let _ = tokio::time::timeout(request.limits.total_timeout, collect_fut).await;
+    collected
+}
+
 fn is_cancelled(cancel: Option<&watch::Receiver<bool>>) -> bool {
     cancel.is_some_and(|rx| *rx.borrow())
 }
@@ -654,6 +1068,16 @@ fn map_data_origin_to_vault(origin: anviksha_core::DataOrigin) -> EvidenceSource
     }
 }
 
+fn map_data_origin_to_collection_method(origin: anviksha_core::DataOrigin) -> CollectionMethod {
+    match origin {
+        anviksha_core::DataOrigin::PublicWeb => CollectionMethod::HttpCapture,
+        anviksha_core::DataOrigin::PublicRegistry => CollectionMethod::RegistryLookup,
+        anviksha_core::DataOrigin::AuthorizedApi => CollectionMethod::AuthorizedApiPull,
+        anviksha_core::DataOrigin::AccountOwnerExport => CollectionMethod::OwnerExportImport,
+        anviksha_core::DataOrigin::LegalSubmission => CollectionMethod::InvestigatorSubmission,
+    }
+}
+
 fn summarize_normalized_payload(payload: &NormalizedPayload) -> String {
     match payload {
         NormalizedPayload::Profile(p) => format!(
@@ -672,6 +1096,20 @@ fn summarize_normalized_payload(payload: &NormalizedPayload) -> String {
             "Authorized evidence record (sha256_present={})",
             sha256.is_some()
         ),
+        NormalizedPayload::DeepSnapshot(s) => format!(
+            "Deep snapshot (id={}, posts={}, comments={}, media={}, revisions={})",
+            s.snapshot_id,
+            s.posts.len(),
+            s.comments.len(),
+            s.media_references.len(),
+            s.revisions.len()
+        ),
+        NormalizedPayload::Historical(h) => format!(
+            "Historical observation (subject={}, revisions={}, imported={})",
+            h.subject_id,
+            h.revisions.len(),
+            h.imported_from_authorized_evidence
+        ),
         NormalizedPayload::Absent { query_target } => {
             format!("Source returned NOT_FOUND for target `{query_target}`")
         }
@@ -685,7 +1123,9 @@ fn to_core_payload(payload: &NormalizedPayload, summary: &str) -> FindingPayload
         NormalizedPayload::Profile(_)
         | NormalizedPayload::Post(_)
         | NormalizedPayload::Infrastructure(_)
-        | NormalizedPayload::EvidenceRecord { .. } => FindingPayload::Present {
+        | NormalizedPayload::EvidenceRecord { .. }
+        | NormalizedPayload::DeepSnapshot(_)
+        | NormalizedPayload::Historical(_) => FindingPayload::Present {
             summary: summary.to_owned(),
             attributes: Vec::new(),
         },
@@ -705,6 +1145,47 @@ fn to_core_payload(payload: &NormalizedPayload, summary: &str) -> FindingPayload
     }
 }
 
+fn build_evidence_completeness_notes(payload: &NormalizedPayload) -> Option<String> {
+    let NormalizedPayload::DeepSnapshot(snap) = payload else {
+        return None;
+    };
+    let comp = snap.completeness.as_ref()?;
+    let raw = if comp.completed {
+        format!(
+            "collection_status=COMPLETE; pages={}/{}; accepted={}/{}; dupes={}",
+            comp.pages_collected,
+            comp.pages_requested,
+            comp.records_accepted,
+            comp.records_received,
+            comp.duplicates_skipped
+        )
+    } else {
+        format!(
+            "collection_status=PARTIAL; pages={}/{}; accepted={}/{}; dupes={}; reason={}",
+            comp.pages_collected,
+            comp.pages_requested,
+            comp.records_accepted,
+            comp.records_received,
+            comp.duplicates_skipped,
+            comp.incomplete_reason
+                .as_deref()
+                .unwrap_or("incomplete collection")
+        )
+    };
+    Some(truncate_safe_ascii(&raw, 250))
+}
+
+fn truncate_safe_ascii(input: &str, max_len: usize) -> String {
+    if input.len() <= max_len {
+        return input.to_owned();
+    }
+    let mut end = max_len;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
 fn serialize_observation_snapshot(norm: &NormalizedResult) -> String {
     let source_ts = match &norm.source_timestamp {
         SourceTimestamp::Available {
@@ -722,6 +1203,15 @@ fn serialize_observation_snapshot(norm: &NormalizedResult) -> String {
         }),
     };
 
+    let structured_payload = match &norm.payload {
+        NormalizedPayload::DeepSnapshot(snap) => serde_json::to_value(snap)
+            .unwrap_or_else(|_| json!({ "snapshot_id": snap.snapshot_id })),
+        NormalizedPayload::Historical(hist) => {
+            serde_json::to_value(hist).unwrap_or_else(|_| json!({ "subject_id": hist.subject_id }))
+        }
+        _ => serde_json::Value::Null,
+    };
+
     json!({
         "connector_id": norm.connector_id.as_str(),
         "status": norm.status.as_str(),
@@ -730,6 +1220,7 @@ fn serialize_observation_snapshot(norm: &NormalizedResult) -> String {
         "collected_at": norm.collected_at.to_rfc3339(),
         "source_timestamp": source_ts,
         "summary": summarize_normalized_payload(&norm.payload),
+        "structured_payload": structured_payload,
     })
     .to_string()
 }

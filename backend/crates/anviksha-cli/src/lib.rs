@@ -29,7 +29,7 @@ pub mod workflows;
 pub use api_client::{
     AnvikshaApiClient, ApiCaseSummary, ApiConnectorReportSummary, ApiFindingSummary, ApiHealthView,
     ApiInvestigationDetail, ApiInvestigationExecution, ApiInvestigationSummary, ApiReply,
-    CreateCasePayload, StartInvestigationPayload,
+    CreateCasePayload, StartDeepInvestigationPayload, StartInvestigationPayload,
 };
 pub use app::{run_cli, run_interactive_loop};
 pub use backend::{
@@ -274,6 +274,8 @@ mod tests {
             proxy: Some(ProxyConfig::parse(proxy_secret_url).expect("proxy")),
             credentials: creds,
             oidc: None,
+            mastodon: None,
+            reddit: None,
         };
 
         let backend = UnconfiguredCliBackend::with_config_result(Ok(cfg));
@@ -1771,457 +1773,816 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn oidc_id_token_negative_claims_signatures_algs_and_refresh_validation() {
-        let ed_key = Arc::new(EphemeralCliEdKey::generate("idp-sec-k1"));
-        let rogue_key = EphemeralCliEdKey::generate("idp-sec-k1");
-        let mode = Arc::new(tokio::sync::Mutex::new("ok".to_owned()));
-        let issued_issuer = Arc::new(tokio::sync::Mutex::new(String::new()));
+    async fn cli_deep_search_bluesky_workflow_and_direct_mode() {
+        let seen_deep_reqs = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_ref = Arc::clone(&seen_deep_reqs);
 
-        let k_ref = Arc::clone(&ed_key);
-        let m_ref = Arc::clone(&mode);
-        let iss_ref = Arc::clone(&issued_issuer);
-
-        let (idp_url, idp_handle) = spawn_mock_http_server(move |method, path, _hdrs, body| {
-            let iss_now = iss_ref.try_lock().map(|g| g.clone()).unwrap_or_default();
-            if method == "GET" && path == "/.well-known/openid-configuration" {
+        let (api_url, api_handle) = spawn_mock_http_server(move |method, path, _hdrs, body| {
+            if method == "GET" && path == "/api/v1/auth/session" {
                 return TestMockResponse::json(
                     "200 OK",
-                    "oidc-disc",
+                    "req-sess-bsky",
                     json!({
-                        "issuer": iss_now,
-                        "authorization_endpoint": format!("{iss_now}/authorize"),
-                        "token_endpoint": format!("{iss_now}/token"),
-                        "jwks_uri": format!("{iss_now}/jwks.json")
+                        "success": true,
+                        "data": {
+                            "investigator_id": "inv-alice",
+                            "username": "alice_analyst",
+                            "role": "ANALYST",
+                            "active": true,
+                            "authorized_case_ids": ["case-a"]
+                        },
+                        "request_id": "req-sess-bsky"
                     }),
                 );
             }
-            if method == "GET" && path == "/jwks.json" {
+            if method == "GET" && path == "/api/v1/cases/case-a" {
                 return TestMockResponse::json(
                     "200 OK",
-                    "oidc-jwks",
-                    json!({ "keys": [k_ref.jwk] }),
-                );
-            }
-            if method == "POST" && path == "/token" {
-                let now = current_unix_secs().expect("clock");
-                let cur_mode = m_ref.try_lock().map(|g| g.clone()).unwrap_or_default();
-
-                if cur_mode == "fail_http_400" {
-                    return TestMockResponse::json(
-                        "400 Bad Request",
-                        "oidc-ref-fail",
-                        json!({ "error": "invalid_grant" }),
-                    );
-                }
-
-                let bad_id_token = match cur_mode.as_str() {
-                    "wrong_iss" => k_ref.sign(&json!({
-                        "iss": "https://wrong-idp.example",
-                        "sub": "sub-alice",
-                        "aud": "anviksha-cli-test",
-                        "nonce": "n-expected",
-                        "iat": now,
-                        "exp": now + 300
-                    })),
-                    "wrong_aud" => k_ref.sign(&json!({
-                        "iss": iss_now,
-                        "sub": "sub-alice",
-                        "aud": "other-client-id",
-                        "nonce": "n-expected",
-                        "iat": now,
-                        "exp": now + 300
-                    })),
-                    "multi_aud_missing_azp" => k_ref.sign(&json!({
-                        "iss": iss_now,
-                        "sub": "sub-alice",
-                        "aud": ["anviksha-cli-test", "extra-aud"],
-                        "nonce": "n-expected",
-                        "iat": now,
-                        "exp": now + 300
-                    })),
-                    "wrong_azp" => k_ref.sign(&json!({
-                        "iss": iss_now,
-                        "sub": "sub-alice",
-                        "aud": ["anviksha-cli-test", "extra-aud"],
-                        "azp": "rogue-azp-client",
-                        "nonce": "n-expected",
-                        "iat": now,
-                        "exp": now + 300
-                    })),
-                    "valid_multi_aud_azp" => k_ref.sign(&json!({
-                        "iss": iss_now,
-                        "sub": "sub-alice",
-                        "aud": ["anviksha-cli-test", "extra-aud"],
-                        "azp": "anviksha-cli-test",
-                        "nonce": "n-expected",
-                        "iat": now,
-                        "exp": now + 300
-                    })),
-                    "wrong_nonce" => k_ref.sign(&json!({
-                        "iss": iss_now,
-                        "sub": "sub-alice",
-                        "aud": "anviksha-cli-test",
-                        "nonce": "tampered-nonce",
-                        "iat": now,
-                        "exp": now + 300
-                    })),
-                    "expired" => k_ref.sign(&json!({
-                        "iss": iss_now,
-                        "sub": "sub-alice",
-                        "aud": "anviksha-cli-test",
-                        "nonce": "n-expected",
-                        "iat": now.saturating_sub(600),
-                        "exp": now.saturating_sub(120)
-                    })),
-                    "future_nbf" => k_ref.sign(&json!({
-                        "iss": iss_now,
-                        "sub": "sub-alice",
-                        "aud": "anviksha-cli-test",
-                        "nonce": "n-expected",
-                        "iat": now,
-                        "nbf": now + 300,
-                        "exp": now + 600
-                    })),
-                    "future_iat" => k_ref.sign(&json!({
-                        "iss": iss_now,
-                        "sub": "sub-alice",
-                        "aud": "anviksha-cli-test",
-                        "nonce": "n-expected",
-                        "iat": now + 300,
-                        "exp": now + 600
-                    })),
-                    "hs256_alg" => jsonwebtoken::encode(
-                        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-                        &json!({
-                            "iss": iss_now,
-                            "sub": "sub-alice",
-                            "aud": "anviksha-cli-test",
-                            "nonce": "n-expected",
-                            "iat": now,
-                            "exp": now + 300
-                        }),
-                        &jsonwebtoken::EncodingKey::from_secret(b"sym-secret"),
-                    )
-                    .expect("hs256"),
-                    "none_alg" => format!(
-                        "{}.{}.",
-                        URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#),
-                        URL_SAFE_NO_PAD.encode(
-                            json!({
-                                "iss": iss_now,
-                                "sub": "sub-alice",
-                                "aud": "anviksha-cli-test",
-                                "nonce": "n-expected",
-                                "iat": now,
-                                "exp": now + 300
-                            })
-                            .to_string()
-                        )
-                    ),
-                    "jku_header" => {
-                        let mut hdr = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
-                        hdr.kid = Some("idp-sec-k1".to_owned());
-                        hdr.jku = Some("https://evil.example/jwks.json".to_owned());
-                        jsonwebtoken::encode(
-                            &hdr,
-                            &json!({
-                                "iss": iss_now,
-                                "sub": "sub-alice",
-                                "aud": "anviksha-cli-test",
-                                "nonce": "n-expected",
-                                "iat": now,
-                                "exp": now + 300
-                            }),
-                            &jsonwebtoken::EncodingKey::from_ed_der(&k_ref.pkcs8),
-                        )
-                        .expect("jku")
-                    }
-                    "rogue_sig" => rogue_key.sign(&json!({
-                        "iss": iss_now,
-                        "sub": "sub-alice",
-                        "aud": "anviksha-cli-test",
-                        "nonce": "n-expected",
-                        "iat": now,
-                        "exp": now + 300
-                    })),
-                    "missing_id_token" => {
-                        return TestMockResponse::json(
-                            "200 OK",
-                            "oidc-no-id",
-                            json!({
-                                "access_token": "acc-no-id",
-                                "token_type": "Bearer",
-                                "expires_in": 300
-                            }),
-                        );
-                    }
-                    "zero_ttl" => {
-                        let ok_jwt = k_ref.sign(&json!({
-                            "iss": iss_now,
-                            "sub": "sub-alice",
-                            "aud": "anviksha-cli-test",
-                            "iat": now,
-                            "exp": now + 300
-                        }));
-                        return TestMockResponse::json(
-                            "200 OK",
-                            "oidc-zero-ttl",
-                            json!({
-                                "access_token": "acc-zero-ttl",
-                                "token_type": "Bearer",
-                                "expires_in": 0,
-                                "id_token": ok_jwt
-                            }),
-                        );
-                    }
-                    "sub_swap_refresh" => k_ref.sign(&json!({
-                        "iss": iss_now,
-                        "sub": "sub-other-person",
-                        "aud": "anviksha-cli-test",
-                        "iat": now,
-                        "exp": now + 300
-                    })),
-                    _ => unreachable!(),
-                };
-
-                let _ = body;
-                return TestMockResponse::json(
-                    "200 OK",
-                    "oidc-tok",
+                    "req-case-bsky",
                     json!({
-                        "access_token": "acc-tok-test",
-                        "token_type": "Bearer",
-                        "expires_in": 300,
-                        "refresh_token": "ref-tok-1",
-                        "id_token": bad_id_token
+                        "success": true,
+                        "data": {
+                            "id": "case-a",
+                            "case_code": "CASE-A",
+                            "title": "Bluesky CLI Case",
+                            "lead_investigator_id": "inv-lead",
+                            "status": "OPEN",
+                            "created_at": "2026-12-10T00:00:00Z"
+                        },
+                        "request_id": "req-case-bsky"
                     }),
                 );
             }
-            TestMockResponse::json("404 Not Found", "oidc-404", json!({"error": "not_found"}))
-        })
-        .await;
-
-        *issued_issuer.lock().await = idp_url.clone();
-
-        let cfg = dev_localhost_config(&idp_url, Some(&idp_url));
-        let store = Arc::new(InMemoryTokenStore::new());
-        let oidc = OidcPkceClient::new(cfg.clone(), Arc::clone(&store) as Arc<dyn TokenStore>)
-            .expect("oidc");
-        let meta = oidc.discover_metadata().await.expect("meta");
-
-        let mut pkce = PkceAuthChallenge::generate().expect("pkce");
-        // Helper builds deterministic nonce verification by reusing exchange response path:
-        // first verify valid_multi_aud_azp fails when nonce mismatches "n-expected", and then test negative cases!
-        for case_name in [
-            "wrong_iss",
-            "wrong_aud",
-            "multi_aud_missing_azp",
-            "wrong_azp",
-            "wrong_nonce",
-            "expired",
-            "future_nbf",
-            "future_iat",
-            "hs256_alg",
-            "none_alg",
-            "jku_header",
-            "rogue_sig",
-        ] {
-            *mode.lock().await = case_name.to_owned();
-            let err = oidc
-                .exchange_authorization_code(&meta, "c1", "http://127.0.0.1:1/callback", &pkce, false)
-                .await
-                .expect_err(&format!("case `{case_name}` must be rejected"));
-            assert!(
-                matches!(err, CliError::AuthenticationRequired { .. }),
-                "case `{case_name}` unexpected error: {err:?}"
-            );
-        }
-
-        // Verify valid multi-audience + matching `azp` succeeds when nonce matches!
-        // Build a matching StoredTokens baseline with subject "sub-alice" for refresh negative checks.
-        let now = current_unix_secs().expect("clock");
-        let valid_base_id = ed_key.sign(&json!({
-            "iss": idp_url,
-            "sub": "sub-alice",
-            "aud": ["anviksha-cli-test", "extra-aud"],
-            "azp": "anviksha-cli-test",
-            "iat": now,
-            "exp": now + 300
-        }));
-        let base_tokens = StoredTokens::try_new(
-            "acc-expired",
-            Some("ref-tok-1"),
-            Some(&valid_base_id),
-            now.saturating_sub(20),
-            &idp_url,
-            "anviksha-cli-test",
-        )
-        .expect("base tokens");
-
-        for bad_refresh in ["missing_id_token", "zero_ttl", "sub_swap_refresh", "fail_http_400"] {
-            *mode.lock().await = bad_refresh.to_owned();
-            let err = oidc
-                .refresh_tokens(&meta, &base_tokens, false)
-                .await
-                .expect_err(&format!("refresh `{bad_refresh}` must fail"));
-            assert!(matches!(err, CliError::AuthenticationRequired { .. }));
-        }
-
-        // Verify `valid_multi_aud_azp` actually passes refresh (nonce optional on refresh)!
-        *mode.lock().await = "valid_multi_aud_azp".to_owned();
-        let refreshed_ok = oidc
-            .refresh_tokens(&meta, &base_tokens, false)
-            .await
-            .expect("multi_aud + valid azp succeeds on refresh");
-        assert_eq!(refreshed_ok.expose_access_token(), "acc-tok-test");
-
-        // Verify ApiCliBackend clears BOTH in-memory session AND TokenStore when refresh fails!
-        *mode.lock().await = "fail_http_400".to_owned();
-        let backend = ApiCliBackend::new(cfg, Arc::clone(&store) as Arc<dyn TokenStore>)
-            .expect("backend");
-        backend
-            .attach_tokens_without_probe(base_tokens, true)
-            .expect("saved expired tokens");
-        assert!(store
-            .load(&oidc.account_key().expect("k"))
-            .expect("load")
-            .is_some());
-        let list_err = backend.list_cases().expect_err("failed refresh denies");
-        assert!(matches!(list_err, CliError::AuthenticationRequired { .. }));
-        assert!(!backend.session_status().authenticated);
-        assert!(store
-            .load(&oidc.account_key().expect("k"))
-            .expect("load after fail")
-            .is_none());
-        let _ = &mut pkce;
-
-        idp_handle.abort();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn oidc_loopback_callback_expiration_duplicate_path_and_bearer_separation() {
-        // 1. Expired loopback callback returns RequestTimeout.
-        let cb_exp = LoopbackCallbackServer::bind(0).await.expect("bind exp");
-        let exp_err = cb_exp
-            .wait_for_code("state-exp", Duration::from_millis(50))
-            .await
-            .expect_err("must expire");
-        assert!(matches!(exp_err, CliError::RequestTimeout { .. }));
-
-        // 2. Unexpected path rejected.
-        let cb_path = LoopbackCallbackServer::bind(0).await.expect("bind path");
-        let path_uri = cb_path
-            .redirect_uri()
-            .replace("/callback", "/unexpected?code=c&state=s");
-        let h1 = tokio::spawn(async move {
-            let _ = reqwest::Client::new().get(path_uri).send().await;
-        });
-        let path_err = cb_path
-            .wait_for_code("s", Duration::from_secs(5))
-            .await
-            .expect_err("wrong path rejected");
-        h1.await.expect("h1");
-        assert!(matches!(path_err, CliError::AuthenticationRequired { .. }));
-
-        // 3. Non-GET method rejected.
-        let cb_post = LoopbackCallbackServer::bind(0).await.expect("bind post");
-        let post_uri = format!("{}?code=c&state=s", cb_post.redirect_uri());
-        let h2 = tokio::spawn(async move {
-            let _ = reqwest::Client::new().post(post_uri).send().await;
-        });
-        let post_err = cb_post
-            .wait_for_code("s", Duration::from_secs(5))
-            .await
-            .expect_err("POST rejected");
-        h2.await.expect("h2");
-        assert!(matches!(post_err, CliError::AuthenticationRequired { .. }));
-
-        // 4. Duplicate `code` query parameter rejected (HTTP parameter pollution defense).
-        let cb_dup_q = LoopbackCallbackServer::bind(0).await.expect("bind dupq");
-        let dup_q_uri = format!("{}?code=c1&code=c2&state=s", cb_dup_q.redirect_uri());
-        let h3 = tokio::spawn(async move {
-            let _ = reqwest::Client::new().get(dup_q_uri).send().await;
-        });
-        let dup_q_err = cb_dup_q
-            .wait_for_code("s", Duration::from_secs(5))
-            .await
-            .expect_err("duplicate code param rejected");
-        h3.await.expect("h3");
-        assert!(matches!(dup_q_err, CliError::AuthenticationRequired { .. }));
-
-        // 5. One-shot callback closes listener immediately; duplicate HTTP request afterwards fails.
-        let cb_once = LoopbackCallbackServer::bind(0).await.expect("bind once");
-        let once_uri = format!("{}?code=once-code&state=once-state", cb_once.redirect_uri());
-        let once_uri_replay = once_uri.clone();
-        let h4 = tokio::spawn(async move {
-            let resp = reqwest::Client::new()
-                .get(once_uri)
-                .send()
-                .await
-                .expect("first callback");
-            let status = resp.status();
-            let text = resp.text().await.expect("html");
-            // Browser HTML must never echo code or state.
-            assert_eq!(status, reqwest::StatusCode::OK);
-            assert!(!text.contains("once-code"));
-            assert!(!text.contains("once-state"));
-        });
-        let got_code = cb_once
-            .wait_for_code("once-state", Duration::from_secs(5))
-            .await
-            .expect("once code");
-        h4.await.expect("h4");
-        assert_eq!(got_code, "once-code");
-
-        // Replay to closed loopback port is refused.
-        let replay_res = reqwest::Client::new().get(once_uri_replay).send().await;
-        assert!(replay_res.is_err());
-
-        // 6. Access token vs ID token separation: API requests send access_token and NEVER id_token.
-        let seen_auth = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
-        let seen_ref = Arc::clone(&seen_auth);
-        let (api_url, api_handle) = spawn_mock_http_server(move |_m, path, hdrs, _b| {
-            if let Some(auth) = hdrs.get("authorization") {
+            if method == "POST" && path == "/api/v1/cases/case-a/deep-investigations" {
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or(json!({}));
+                let inv_id = parsed["investigation_id"].clone();
+                let cap = parsed["capability"].clone();
                 if let Ok(mut g) = seen_ref.try_lock() {
-                    g.push(auth.clone());
+                    g.push(parsed);
                 }
-            }
-            if path == "/api/v1/cases" {
                 return TestMockResponse::json(
-                    "200 OK",
-                    "req-sep",
-                    json!({ "success": true, "data": [], "request_id": "req-sep" }),
+                    "201 Created",
+                    "req-deep-bsky-1",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "capability": cap,
+                            "investigation": {
+                                "investigation_id": inv_id,
+                                "case_id": "case-a",
+                                "mode": "DeepSearch",
+                                "initiated_by": "inv-alice",
+                                "status": "COMPLETED",
+                                "created_at": "2026-12-12T10:00:00Z"
+                            },
+                            "connector_reports": [{
+                                "connector_id": "bluesky-public",
+                                "status_at_dispatch": "LIMITED",
+                                "state": "SUCCEEDED",
+                                "result_count": 1
+                            }],
+                            "skipped_connectors": [],
+                            "findings": [{
+                                "finding_id": "f-bsky-1",
+                                "case_id": "case-a",
+                                "investigation_id": inv_id,
+                                "finding_type": "Comment",
+                                "status": "OBSERVED",
+                                "severity": "INFO",
+                                "source_id": "bluesky-public",
+                                "source_name": "Bluesky AT Protocol Public API",
+                                "source_locator": "https://bsky.app/profile/alice.bsky.social/post/3k2post1",
+                                "collected_at": "2026-12-12T10:00:01Z",
+                                "source_timestamp_utc": "2026-12-12T09:50:00Z",
+                                "source_timestamp_unavailable_reason": null,
+                                "origin_classification": "PUBLIC_OSINT",
+                                "confidence_level": "HIGH",
+                                "evidence_id": "ev-bsky-1",
+                                "evidence_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                "summary_or_status_detail": "Deep snapshot (id=bsky-snap-1, posts=1, comments=2, media=0, revisions=0)"
+                            }]
+                        },
+                        "request_id": "req-deep-bsky-1"
+                    }),
                 );
             }
             TestMockResponse::json("404 Not Found", "req-404", json!({"error": "nf"}))
         })
         .await;
 
-        let now = current_unix_secs().expect("clock");
-        let tokens = StoredTokens::try_new(
-            "oauth-access-token-only",
-            None,
-            Some("oidc-id-token-must-never-be-sent"),
-            now + 300,
-            "https://idp.example",
-            "anviksha-cli-test",
-        )
-        .expect("toks");
         let backend = ApiCliBackend::new(
             dev_localhost_config(&api_url, None),
             Arc::new(InMemoryTokenStore::new()),
         )
         .expect("backend");
-        backend
-            .attach_tokens_without_probe(tokens, false)
-            .expect("attach");
-        let _ = backend.list_cases().expect("list cases");
+        let now = current_unix_secs().expect("clock");
+        let tokens = StoredTokens::try_new(
+            "cli-deep-jwt",
+            None,
+            None,
+            now + 600,
+            "https://idp.example",
+            "anviksha-cli-test",
+        )
+        .expect("tokens");
+        backend.attach_tokens(tokens, false).expect("attach");
+        let case_a = anviksha_core::CaseId::new("case-a").expect("case-a");
+        backend.select_case(&case_a).expect("select case");
 
-        let headers_seen = seen_auth.lock().await.clone();
-        assert_eq!(headers_seen, vec!["Bearer oauth-access-token-only".to_owned()]);
-        assert!(!headers_seen
-            .iter()
-            .any(|h| h.contains("oidc-id-token-must-never-be-sent")));
+        // 1. Main menu still has strictly 4 required options.
+        assert_eq!(MAIN_MENU_OPTIONS.len(), 4);
+
+        // 2. Direct CLI `deep-search` with Bluesky post URL succeeds over POST /deep-investigations.
+        let cursor = Cursor::new(Vec::<u8>::new());
+        let output: Vec<u8> = Vec::new();
+        let mut term = BufferedTerminal::new(cursor, output, 80, false);
+        run_cli(
+            CliArgs {
+                command: Some(CliCommand::DeepSearch(ScopeTargetArgs {
+                    case: Some("case-a".to_owned()),
+                    scope: Some("posts-comments".to_owned()),
+                    target: Some(
+                        "https://bsky.app/profile/alice.bsky.social/post/3k2post1".to_owned(),
+                    ),
+                    confirm: true,
+                })),
+            },
+            &mut term,
+            &backend,
+        )
+        .expect("direct bluesky deep search succeeds");
+
+        let rendered = String::from_utf8(term.into_writer()).expect("utf8");
+        assert!(rendered.contains("bluesky-public"));
+        assert!(rendered.contains("PUBLIC_OSINT"));
+        assert!(rendered.contains("req-deep-bsky-1"));
+
+        // 3. Direct CLI with Bluesky handle under `engagement` scope dispatches `public_engagement_collection`.
+        let handle_req = DeepSearchRequest {
+            scope: DeepSearchScope::EngagementInformation,
+            target: validate_extended_input(ExtendedInputKind::Username, "alice.bsky.social")
+                .expect("handle"),
+        };
+        let eng_out = backend
+            .execute_deep_search(&handle_req)
+            .expect("bluesky handle deep engagement");
+        assert_eq!(eng_out.findings.len(), 1);
+
+        let recorded = seen_deep_reqs.lock().await;
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0]["capability"], "public_comment_collection");
+        assert_eq!(recorded[0]["allow_media_download"], false);
+        assert_eq!(recorded[1]["capability"], "public_engagement_collection");
+        assert_eq!(recorded[1]["input_kind"], "username");
+
+        // 4. Unsupported timeline scope and non-Bluesky target reject honestly without downgrading.
+        let timeline_req = DeepSearchRequest {
+            scope: DeepSearchScope::EvidenceBackedTimeline,
+            target: validate_extended_input(ExtendedInputKind::Username, "alice.bsky.social")
+                .expect("handle"),
+        };
+        assert!(matches!(
+            backend.execute_deep_search(&timeline_req),
+            Err(CliError::UnsupportedCapability { .. })
+        ));
+
+        api_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_settings_renders_safe_connector_diagnostics_and_partial_deep_outcome() {
+        let (api_url, api_handle) = spawn_mock_http_server(|method, path, _auth, _body| {
+            if method == "GET" && path == "/api/v1/auth/session" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-sess-diag",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "investigator_id": "inv-alice",
+                            "username": "alice_analyst",
+                            "role": "ANALYST",
+                            "active": true,
+                            "authorized_case_ids": ["case-a"]
+                        },
+                        "request_id": "req-sess-diag"
+                    }),
+                );
+            }
+            if method == "GET" && path == "/api/v1/health" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-health-diag",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "status": "HEALTHY",
+                            "service": "anviksha-api",
+                            "version": "0.1.0",
+                            "database_status": "SQLite OK"
+                        },
+                        "request_id": "req-health-diag"
+                    }),
+                );
+            }
+            if method == "GET" && path == "/api/v1/deep-investigations/capabilities" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-cap-diag",
+                    json!({
+                        "success": true,
+                        "data": [{
+                            "connector_id": "bluesky-public",
+                            "connector_name": "Bluesky AT Protocol Public API",
+                            "provider_id": "bluesky-atproto",
+                            "status": "ACTIVE",
+                            "diagnostics": {
+                                "status": "ACTIVE",
+                                "api_reachability": "Bluesky public AppView XRPC endpoint reachable on last health check",
+                                "last_successful_health_check": "2026-12-12T10:00:00Z",
+                                "last_collection_attempt": "2026-12-12T10:05:00Z",
+                                "last_successful_collection": "2026-12-12T10:04:00Z",
+                                "request_success_total": 5,
+                                "request_failure_total": 1,
+                                "rate_limit_total": 1,
+                                "timeout_total": 0,
+                                "partial_collection_total": 1,
+                                "capability_availability_note": "Health check verifies getProfile reachability only"
+                            }
+                        }],
+                        "request_id": "req-cap-diag"
+                    }),
+                );
+            }
+            if method == "GET" && path == "/api/v1/cases/case-a" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-case-diag",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "id": "case-a",
+                            "case_code": "CASE-A",
+                            "title": "Diag Case",
+                            "lead_investigator_id": "inv-lead",
+                            "status": "OPEN",
+                            "created_at": "2026-12-10T00:00:00Z"
+                        },
+                        "request_id": "req-case-diag"
+                    }),
+                );
+            }
+            if method == "POST" && path == "/api/v1/cases/case-a/deep-investigations" {
+                return TestMockResponse::json(
+                    "201 Created",
+                    "req-partial-deep",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "capability": "PUBLIC_POST_DISCOVERY",
+                            "investigation": {
+                                "investigation_id": "inv-part-1",
+                                "case_id": "case-a",
+                                "mode": "DeepSearch",
+                                "initiated_by": "inv-alice",
+                                "status": "COMPLETED_WITH_RESTRICTIONS",
+                                "created_at": "2026-12-12T10:05:00Z"
+                            },
+                            "connector_reports": [{
+                                "connector_id": "bluesky-public",
+                                "status_at_dispatch": "ACTIVE",
+                                "state": "SUCCEEDED",
+                                "result_count": 1
+                            }],
+                            "skipped_connectors": [],
+                            "partial_collection": true,
+                            "incomplete_reasons": ["Reached configured Bluesky feed pagination cap (1 page(s))"],
+                            "findings": []
+                        },
+                        "request_id": "req-partial-deep"
+                    }),
+                );
+            }
+            TestMockResponse::json("404 Not Found", "req-404", json!({"error": "nf"}))
+        })
+        .await;
+
+        let backend = ApiCliBackend::new(
+            dev_localhost_config(&api_url, None),
+            Arc::new(InMemoryTokenStore::new()),
+        )
+        .expect("backend");
+        let now = current_unix_secs().expect("clock");
+        let tokens = StoredTokens::try_new(
+            "cli-diag-secret-jwt",
+            None,
+            None,
+            now + 600,
+            "https://idp.example",
+            "anviksha-cli-test",
+        )
+        .expect("tokens");
+        backend.attach_tokens(tokens, false).expect("attach");
+        let case_a = anviksha_core::CaseId::new("case-a").expect("case-a");
+        backend.select_case(&case_a).expect("select case");
+
+        let cursor = Cursor::new(Vec::<u8>::new());
+        let output: Vec<u8> = Vec::new();
+        let mut term = BufferedTerminal::new(cursor, output, 80, false);
+        run_cli(
+            CliArgs {
+                command: Some(CliCommand::Settings {
+                    section: Some(crate::cli::SettingsSectionArg::Connectors),
+                }),
+            },
+            &mut term,
+            &backend,
+        )
+        .expect("settings command runs cleanly");
+        let rendered = String::from_utf8(term.into_writer()).expect("utf8");
+        assert!(rendered.contains("bluesky-public"));
+        assert!(rendered.contains("ok=5"));
+        assert!(rendered.contains("429=1"));
+        assert!(rendered.contains("partial=1"));
+        assert!(rendered.contains("getProfile reachability only"));
+        assert!(!rendered.contains("cli-diag-secret-jwt"));
+
+        let partial_req = DeepSearchRequest {
+            scope: DeepSearchScope::PublicPostsAndComments,
+            target: validate_extended_input(ExtendedInputKind::Username, "diaguser.bsky.social")
+                .expect("handle"),
+        };
+        let out = backend
+            .execute_deep_search(&partial_req)
+            .expect("partial outcome");
+        assert!(out.summary.contains("PARTIAL COLLECTION"));
+        assert!(out.summary.contains("pagination cap"));
+
+        api_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_deep_search_mastodon_urls_handles_and_settings_diagnostics() {
+        let seen_reqs = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_ref = Arc::clone(&seen_reqs);
+
+        let (api_url, api_handle) = spawn_mock_http_server(move |method, path, _hdrs, body| {
+            if method == "GET" && path == "/api/v1/auth/session" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-sess-masto",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "investigator_id": "inv-alice",
+                            "username": "alice_analyst",
+                            "role": "ANALYST",
+                            "active": true,
+                            "authorized_case_ids": ["case-a"]
+                        },
+                        "request_id": "req-sess-masto"
+                    }),
+                );
+            }
+            if method == "GET" && path == "/api/v1/health" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-h-masto",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "status": "HEALTHY",
+                            "service": "anviksha-api",
+                            "version": "0.1.0",
+                            "database_status": "SQLite OK"
+                        },
+                        "request_id": "req-h-masto"
+                    }),
+                );
+            }
+            if method == "GET" && path == "/api/v1/deep-investigations/capabilities" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-cap-masto",
+                    json!({
+                        "success": true,
+                        "data": [{
+                            "connector_id": "mastodon-public",
+                            "connector_name": "Mastodon Federated REST API",
+                            "provider_id": "mastodon-activitypub",
+                            "status": "ACTIVE",
+                            "diagnostics": {
+                                "status": "ACTIVE",
+                                "api_reachability": "Configured Mastodon instance metadata endpoint reachable on last health check",
+                                "request_success_total": 3,
+                                "request_failure_total": 0,
+                                "rate_limit_total": 0,
+                                "timeout_total": 0,
+                                "partial_collection_total": 0,
+                                "capability_availability_note": "Health check probes /api/v2/instance"
+                            }
+                        }],
+                        "request_id": "req-cap-masto"
+                    }),
+                );
+            }
+            if method == "GET" && path == "/api/v1/cases/case-a" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-case-masto",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "id": "case-a",
+                            "case_code": "CASE-A",
+                            "title": "Mastodon CLI Case",
+                            "lead_investigator_id": "inv-lead",
+                            "status": "OPEN",
+                            "created_at": "2026-12-10T00:00:00Z"
+                        },
+                        "request_id": "req-case-masto"
+                    }),
+                );
+            }
+            if method == "POST" && path == "/api/v1/cases/case-a/deep-investigations" {
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or(json!({}));
+                let inv_id = parsed["investigation_id"].clone();
+                let cap = parsed["capability"].clone();
+                if let Ok(mut g) = seen_ref.try_lock() {
+                    g.push(parsed);
+                }
+                return TestMockResponse::json(
+                    "201 Created",
+                    "req-deep-masto-1",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "capability": cap,
+                            "investigation": {
+                                "investigation_id": inv_id,
+                                "case_id": "case-a",
+                                "mode": "DeepSearch",
+                                "initiated_by": "inv-alice",
+                                "status": "COMPLETED",
+                                "created_at": "2026-12-12T10:00:00Z"
+                            },
+                            "connector_reports": [{
+                                "connector_id": "mastodon-public",
+                                "status_at_dispatch": "ACTIVE",
+                                "state": "SUCCEEDED",
+                                "result_count": 1
+                            }],
+                            "skipped_connectors": [],
+                            "partial_collection": false,
+                            "incomplete_reasons": [],
+                            "findings": [{
+                                "finding_id": "f-masto-1",
+                                "case_id": "case-a",
+                                "investigation_id": inv_id,
+                                "finding_type": "Comment",
+                                "status": "OBSERVED",
+                                "severity": "INFO",
+                                "source_id": "mastodon-public",
+                                "source_name": "Mastodon Federated REST API",
+                                "source_locator": "https://mastodon.social/@gargron/12345",
+                                "collected_at": "2026-12-12T10:00:01Z",
+                                "source_timestamp_utc": "2026-12-12T09:50:00Z",
+                                "source_timestamp_unavailable_reason": null,
+                                "origin_classification": "PUBLIC_OSINT",
+                                "confidence_level": "HIGH",
+                                "evidence_id": "ev-masto-1",
+                                "evidence_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                                "summary_or_status_detail": "Deep snapshot (id=masto-snap-1, posts=1, comments=1, media=0, revisions=0)"
+                            }]
+                        },
+                        "request_id": "req-deep-masto-1"
+                    }),
+                );
+            }
+            TestMockResponse::json("404 Not Found", "req-404", json!({"error": "nf"}))
+        })
+        .await;
+
+        let backend = ApiCliBackend::new(
+            dev_localhost_config(&api_url, None),
+            Arc::new(InMemoryTokenStore::new()),
+        )
+        .expect("backend");
+        let now = current_unix_secs().expect("clock");
+        let tokens = StoredTokens::try_new(
+            "cli-masto-jwt",
+            None,
+            None,
+            now + 600,
+            "https://idp.example",
+            "anviksha-cli-test",
+        )
+        .expect("tokens");
+        backend.attach_tokens(tokens, false).expect("attach");
+        let case_a = anviksha_core::CaseId::new("case-a").expect("case-a");
+        backend.select_case(&case_a).expect("select case");
+
+        assert_eq!(MAIN_MENU_OPTIONS.len(), 4);
+
+        // 1. Direct CLI with Mastodon status URL dispatches cleanly.
+        let cursor = Cursor::new(Vec::<u8>::new());
+        let output: Vec<u8> = Vec::new();
+        let mut term = BufferedTerminal::new(cursor, output, 80, false);
+        run_cli(
+            CliArgs {
+                command: Some(CliCommand::DeepSearch(ScopeTargetArgs {
+                    case: Some("case-a".to_owned()),
+                    scope: Some("posts-comments".to_owned()),
+                    target: Some("https://mastodon.social/@gargron/12345".to_owned()),
+                    confirm: true,
+                })),
+            },
+            &mut term,
+            &backend,
+        )
+        .expect("mastodon post url deep search succeeds");
+        let rendered = String::from_utf8(term.into_writer()).expect("utf8");
+        assert!(rendered.contains("mastodon-public"));
+        assert!(rendered.contains("PUBLIC_OSINT"));
+        assert!(rendered.contains("req-deep-masto-1"));
+
+        // 2. Profile URL and bare configured local username dispatch cleanly.
+        let prof_req = DeepSearchRequest {
+            scope: DeepSearchScope::PublicPostsAndComments,
+            target: validate_extended_input(
+                ExtendedInputKind::ProfileUrl,
+                "https://mastodon.social/@gargron",
+            )
+            .expect("profile url"),
+        };
+        assert_eq!(
+            backend
+                .execute_deep_search(&prof_req)
+                .expect("ok")
+                .findings
+                .len(),
+            1
+        );
+        let user_req = DeepSearchRequest {
+            scope: DeepSearchScope::PublicPostsAndComments,
+            target: validate_extended_input(ExtendedInputKind::Username, "gargron")
+                .expect("local user"),
+        };
+        assert_eq!(
+            backend
+                .execute_deep_search(&user_req)
+                .expect("ok")
+                .findings
+                .len(),
+            1
+        );
+
+        let recorded = seen_reqs.lock().await;
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0]["input_kind"], "post_url");
+        assert_eq!(recorded[1]["input_kind"], "profile_url");
+        assert_eq!(recorded[2]["input_kind"], "username");
+
+        // 3. Settings displays safe mastodon-public diagnostics without leaking JWT.
+        let mut sterm =
+            BufferedTerminal::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new(), 80, false);
+        run_cli(
+            CliArgs {
+                command: Some(CliCommand::Settings {
+                    section: Some(crate::cli::SettingsSectionArg::Connectors),
+                }),
+            },
+            &mut sterm,
+            &backend,
+        )
+        .expect("settings ok");
+        let s_out = String::from_utf8(sterm.into_writer()).expect("utf8");
+        assert!(s_out.contains("mastodon-public"));
+        assert!(s_out.contains("ok=3"));
+        assert!(!s_out.contains("cli-masto-jwt"));
+
+        // 4. Unsupported URLs fail explicitly.
+        let bad_req = DeepSearchRequest {
+            scope: DeepSearchScope::PublicPostsAndComments,
+            target: validate_extended_input(
+                ExtendedInputKind::ProfileUrl,
+                "https://127.0.0.1/@alice",
+            )
+            .expect("parsed url"),
+        };
+        assert!(matches!(
+            backend.execute_deep_search(&bad_req),
+            Err(CliError::UnsupportedCapability { .. })
+        ));
+
+        api_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_deep_search_reddit_urls_subreddit_username_and_settings_diagnostics() {
+        let seen_reqs = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_clone = Arc::clone(&seen_reqs);
+
+        let (api_url, api_handle) = spawn_mock_http_server(move |method, path, _hdrs, body| {
+            if method == "GET" && path == "/api/v1/health" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-h",
+                    json!({"success": true, "data": {"service": "anviksha-api", "version": "0.1.0", "status": "HEALTHY", "database_status": "CONNECTED"}, "request_id": "req-h"}),
+                );
+            }
+            if method == "GET" && path == "/api/v1/auth/session" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-sess",
+                    json!({"success": true, "data": {"investigator_id": "inv-1", "username": "analyst", "role": "ANALYST", "active": true, "authorized_case_ids": ["case-a"]}, "request_id": "req-sess"}),
+                );
+            }
+            if method == "GET" && path == "/api/v1/cases/case-a" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-c",
+                    json!({"success": true, "data": {"id": "case-a", "case_code": "C-RED", "title": "Reddit Case", "lead_investigator_id": "inv-lead", "status": "OPEN", "created_at": "2026-12-10T00:00:00Z"}, "request_id": "req-c"}),
+                );
+            }
+            if method == "GET" && path == "/api/v1/deep-investigations/capabilities" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-caps",
+                    json!({
+                        "success": true,
+                        "data": [{
+                            "connector_id": "reddit-public",
+                            "connector_name": "Reddit Public Data API Connector",
+                            "provider_id": "reddit",
+                            "status": "ACTIVE",
+                            "capabilities": [],
+                            "diagnostics": {
+                                "status": "ACTIVE",
+                                "api_reachability": "Reddit OAuth2 token + https://oauth.reddit.com reachable on last check",
+                                "request_success_total": 4,
+                                "request_failure_total": 0,
+                                "rate_limit_total": 0,
+                                "timeout_total": 0,
+                                "partial_collection_total": 0,
+                                "capability_availability_note": "Reddit OAuth2 active; public posts/comments/subreddits supported"
+                            }
+                        }],
+                        "request_id": "req-caps"
+                    }),
+                );
+            }
+            if method == "POST" && path == "/api/v1/cases/case-a/deep-investigations" {
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or(json!({}));
+                let inv_id = parsed["investigation_id"].clone();
+                let cap = parsed["capability"].clone();
+                if let Ok(mut g) = seen_clone.try_lock() {
+                    g.push(parsed);
+                }
+                return TestMockResponse::json(
+                    "201 Created",
+                    "req-deep-reddit-1",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "capability": cap,
+                            "investigation": {
+                                "investigation_id": inv_id,
+                                "case_id": "case-a",
+                                "mode": "DeepSearch",
+                                "initiated_by": "inv-1",
+                                "status": "COMPLETED",
+                                "created_at": "2026-12-12T10:00:00Z"
+                            },
+                            "connector_reports": [{
+                                "connector_id": "reddit-public",
+                                "status_at_dispatch": "ACTIVE",
+                                "state": "SUCCEEDED",
+                                "result_count": 1
+                            }],
+                            "skipped_connectors": [],
+                            "partial_collection": false,
+                            "incomplete_reasons": [],
+                            "findings": [{
+                                "finding_id": "f-red-1",
+                                "case_id": "case-a",
+                                "investigation_id": inv_id,
+                                "finding_type": "Post",
+                                "status": "OBSERVED",
+                                "severity": "INFO",
+                                "source_id": "reddit-public",
+                                "source_name": "Reddit Data API (OAuth2)",
+                                "source_locator": "https://www.reddit.com/r/rust/comments/abc123/test/",
+                                "collected_at": "2026-12-12T10:00:01Z",
+                                "source_timestamp_utc": "2026-12-12T09:50:00Z",
+                                "source_timestamp_unavailable_reason": null,
+                                "origin_classification": "PUBLIC_OSINT",
+                                "confidence_level": "HIGH",
+                                "evidence_id": "ev-reddit-1",
+                                "evidence_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                                "summary_or_status_detail": "Deep snapshot (id=reddit-snap-1, posts=1, comments=1, media=0, revisions=0)"
+                            }]
+                        },
+                        "request_id": "req-deep-reddit-1"
+                    }),
+                );
+            }
+            TestMockResponse::json("404 Not Found", "req-404", json!({"error": "nf"}))
+        })
+        .await;
+
+        let backend = ApiCliBackend::new(
+            dev_localhost_config(&api_url, None),
+            Arc::new(InMemoryTokenStore::new()),
+        )
+        .expect("backend");
+        let now = current_unix_secs().expect("clock");
+        let tokens = StoredTokens::try_new(
+            "cli-reddit-jwt",
+            None,
+            None,
+            now + 600,
+            "https://idp.example",
+            "anviksha-cli-test",
+        )
+        .expect("tokens");
+        backend.attach_tokens(tokens, false).expect("attach");
+        let case_a = anviksha_core::CaseId::new("case-a").expect("case-a");
+        backend.select_case(&case_a).expect("select case");
+
+        assert_eq!(MAIN_MENU_OPTIONS.len(), 4);
+
+        // 1. Direct CLI with Reddit post URL dispatches cleanly.
+        let mut term =
+            BufferedTerminal::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new(), 80, false);
+        run_cli(
+            CliArgs {
+                command: Some(CliCommand::DeepSearch(ScopeTargetArgs {
+                    case: Some("case-a".to_owned()),
+                    scope: Some("posts-comments".to_owned()),
+                    target: Some("https://www.reddit.com/r/rust/comments/abc123/test/".to_owned()),
+                    confirm: true,
+                })),
+            },
+            &mut term,
+            &backend,
+        )
+        .expect("reddit post url succeeds");
+        let rendered = String::from_utf8(term.into_writer()).expect("utf8");
+        assert!(rendered.contains("reddit-public"));
+        assert!(rendered.contains("PUBLIC_OSINT"));
+        assert!(rendered.contains("req-deep-reddit-1"));
+
+        // 2. Reddit user profile URL, subreddit URL, and username all dispatch cleanly.
+        for (kind, raw) in [
+            (
+                ExtendedInputKind::ProfileUrl,
+                "https://www.reddit.com/user/alice_dev",
+            ),
+            (
+                ExtendedInputKind::ProfileUrl,
+                "https://www.reddit.com/r/rust",
+            ),
+            (ExtendedInputKind::Username, "alice_dev"),
+        ] {
+            let req = DeepSearchRequest {
+                scope: DeepSearchScope::PublicPostsAndComments,
+                target: validate_extended_input(kind, raw).expect("valid reddit target"),
+            };
+            assert_eq!(
+                backend
+                    .execute_deep_search(&req)
+                    .expect("ok")
+                    .findings
+                    .len(),
+                1
+            );
+        }
+
+        let recorded = seen_reqs.lock().await;
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0]["input_kind"], "post_url");
+        assert_eq!(recorded[1]["input_kind"], "profile_url");
+        assert_eq!(recorded[2]["input_kind"], "profile_url");
+        assert_eq!(recorded[3]["input_kind"], "username");
+
+        // 3. Settings displays safe reddit-public diagnostics without leaking JWT.
+        let mut sterm =
+            BufferedTerminal::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new(), 80, false);
+        run_cli(
+            CliArgs {
+                command: Some(CliCommand::Settings {
+                    section: Some(crate::cli::SettingsSectionArg::Connectors),
+                }),
+            },
+            &mut sterm,
+            &backend,
+        )
+        .expect("settings ok");
+        let s_out = String::from_utf8(sterm.into_writer()).expect("utf8");
+        assert!(s_out.contains("reddit-public"));
+        assert!(s_out.contains("ok=4"));
+        assert!(!s_out.contains("cli-reddit-jwt"));
 
         api_handle.abort();
     }

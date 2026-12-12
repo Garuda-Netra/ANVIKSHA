@@ -2,12 +2,14 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{CoreError, CoreResult};
 
 /// Verification status attached to every ANVIKSHA finding.
 ///
 /// `NOT_FOUND` must never be interpreted as proof of non-existence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FindingStatus {
     /// Authoritatively or cryptographically verified from a trusted source.
     Verified,
@@ -52,7 +54,7 @@ impl fmt::Display for FindingStatus {
 }
 
 /// Qualitative confidence tier for a finding or correlation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ConfidenceLevel {
     Unknown,
     Low,
@@ -72,7 +74,7 @@ impl ConfidenceLevel {
 }
 
 /// Confidence tier paired with a mandatory human-readable rationale.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfidenceAssessment {
     level: ConfidenceLevel,
     rationale: String,
@@ -104,7 +106,7 @@ impl ConfidenceAssessment {
 }
 
 /// Risk / impact severity level (primarily for security & vulnerability findings).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SeverityLevel {
     Unknown,
     Informational,
@@ -128,14 +130,14 @@ impl SeverityLevel {
 }
 
 /// High-level boundary separating public OSINT from authorized private evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EvidenceClassification {
     PublicOsint,
     AuthorizedPrivate,
 }
 
 /// Specific provenance origin of collected data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DataOrigin {
     /// Openly accessible web page or public feed without authentication.
     PublicWeb,
