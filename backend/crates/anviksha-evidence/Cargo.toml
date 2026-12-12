@@ -1,0 +1,15 @@
+[package]
+name = "anviksha-evidence"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anviksha-core.workspace = true
+anviksha-config.workspace = true
+anviksha-security.workspace = true
+anviksha-storage.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

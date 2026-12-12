@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/anviksha-core",
+    "crates/anviksha-config",
+    "crates/anviksha-security",
+    "crates/anviksha-storage",
+    "crates/anviksha-evidence",
+    "crates/anviksha-connectors",
+    "crates/anviksha-intel",
+    "crates/anviksha-engine",
+    "crates/anviksha-reports",
+    "crates/anviksha-maltego",
+    "crates/anviksha-api",
+    "crates/anviksha-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+# Centralized internal workspace crates and storage runtime dependencies.
+# Additional HTTP/CLI/serialization crates will be added here in later stages.
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+http = "1"
+jsonwebtoken = "9"
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls-no-provider",
+    "http2",
+    "charset",
+    "socks",
+] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
+    "sqlite",
+    "postgres",
+    "migrate",
+    "macros",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+tower = { version = "0.5", features = ["util"] }
+
+anviksha-core = { path = "crates/anviksha-core" }
+anviksha-config = { path = "crates/anviksha-config" }
+anviksha-security = { path = "crates/anviksha-security" }
+anviksha-storage = { path = "crates/anviksha-storage" }
+anviksha-evidence = { path = "crates/anviksha-evidence" }
+anviksha-connectors = { path = "crates/anviksha-connectors" }
+anviksha-intel = { path = "crates/anviksha-intel" }
+anviksha-engine = { path = "crates/anviksha-engine" }
+anviksha-reports = { path = "crates/anviksha-reports" }
+anviksha-maltego = { path = "crates/anviksha-maltego" }
+anviksha-api = { path = "crates/anviksha-api" }

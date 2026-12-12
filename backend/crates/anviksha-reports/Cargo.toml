@@ -1,0 +1,20 @@
+[package]
+name = "anviksha-reports"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anviksha-connectors.workspace = true
+anviksha-core.workspace = true
+anviksha-engine.workspace = true
+anviksha-evidence.workspace = true
+anviksha-intel.workspace = true
+anviksha-security.workspace = true
+anviksha-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+anviksha-config.workspace = true

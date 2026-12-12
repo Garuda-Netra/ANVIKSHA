@@ -1,0 +1,87 @@
+# `anviksha-cli`
+
+Professional interactive and scriptable Rust terminal client for **ANVIKSHA (अन्वीक्षा)** — *The Eye of Intelligence*.
+
+---
+
+## 1. Architecture Overview
+
+- **`cli.rs`:** Clap v4 parser preserving the 4 main options (`interactive`, `normal-search`, `deep-search`, `advanced-search`, `settings`) plus scriptable `auth` and `cases` subcommands.
+- **`menu.rs`:** Strict 4-option main menu (`Normal Search`, `Deep Search`, `Advanced Deep Search`, `Settings`) plus separate `Back` / `Exit`.
+- **`config.rs` (`CliApiConfig`):** Validates `ANVIKSHA_API_URL`, OIDC client settings, timeouts, and HTTPS / dev-localhost transport rules; forbids `ANVIKSHA_OIDC_CLIENT_SECRET`.
+- **`oidc_client.rs` (`OidcPkceClient`):** Standards-based OIDC Authorization Code Flow with `S256` PKCE, `127.0.0.1` loopback listener, `state` & `nonce` verification, JWKS-backed ID token verification, refresh (when issued), and explicit stateless-JWT logout semantics.
+- **`token_store.rs` (`TokenStore`):** Wraps tokens in `SecretString` with redacted `Debug`. Uses Linux Freedesktop Secret Service (`secret-tool` over piped stdin) when available and refuses plaintext disk fallback (`CliError::SecureStorageUnavailable`) when unavailable.
+- **`api_client.rs` (`AnvikshaApiClient`):** Authenticated `reqwest` + `rustls` client with automatic redirects disabled (`Policy::none()`), strict connect/request timeouts, streamed byte-size caps, standard JSON envelope parsing, `X-Request-Id` propagation, and zero bearer-token logging.
+- **`backend.rs` (`CliBackend`):** Houses both `UnconfiguredCliBackend` (standalone) and `ApiCliBackend` (REST API + `BackendCapabilities` guards preventing silent scope downgrades).
+- **`workflows.rs` & `settings.rs`:** Interactive and direct workflows enforcing explicit case selection, masked confirmation, distinct epistemic statuses, and redacted diagnostics.
+
+---
+
+## 2. API Connection & Environment Configuration
+
+### Production Configuration (HTTPS Enforced)
+```bash
+export ANVIKSHA_ENV=production
+export ANVIKSHA_API_URL=https://api.anviksha.example
+export ANVIKSHA_OIDC_ISSUER_URL=https://idp.anviksha.example
+export ANVIKSHA_OIDC_CLIENT_ID=anviksha-native-cli
+export ANVIKSHA_OIDC_SCOPES="openid profile"
+export ANVIKSHA_API_CONNECT_TIMEOUT_SECS=5
+export ANVIKSHA_API_REQUEST_TIMEOUT_SECS=30
+```
+
+### Local Development Configuration (`http://127.0.0.1` Explicit Opt-In)
+```bash
+export ANVIKSHA_ENV=development
+export ANVIKSHA_ALLOW_INSECURE_LOCALHOST_HTTP=true
+export ANVIKSHA_API_URL=http://127.0.0.1:8080
+export ANVIKSHA_OIDC_ISSUER_URL=http://127.0.0.1:9000
+export ANVIKSHA_OIDC_CLIENT_ID=anviksha-native-cli
+```
+
+Remote `http://` URLs, embedded credentials (`user:pass@`), non-HTTP schemes, and `ANVIKSHA_OIDC_CLIENT_SECRET` are rejected cleanly at startup.
+
+---
+
+## 3. OIDC Client Registration & PKCE Flow
+
+Register the CLI as a **public native OIDC client** (no client secret) with loopback redirect URIs allowed (`http://127.0.0.1/callback`, dynamic ephemeral ports permitted per RFC 8252).
+
+1. CLI binds `127.0.0.1:<ephemeral_port>` exclusively on IPv4 loopback.
+2. Generates CSPRNG `code_verifier` (`S256`), `state`, and `nonce` via `ring`.
+3. Fetches & validates OP `.well-known/openid-configuration` (exact `issuer` match, redirects disabled).
+4. Opens the system browser (`xdg-open` on Linux) or displays the URL safely without password prompts.
+5. Verifies `state` in constant time on loopback callback, exchanges `code` + `code_verifier` (no client secret), validates `id_token` signature via OP `jwks_uri` (`iss`, `aud`, `exp`, `nbf`, `sub`, `nonce`), and queries `GET /api/v1/auth/session` so investigator ID, role, and authorized case IDs come strictly from the trusted API database.
+
+---
+
+## 4. Secure Token Storage & Logout Semantics
+
+- **Linux (`OsKeyringTokenStore`):** Stores tokens inside Freedesktop Secret Service via `secret-tool` over stdin (`DBUS_SESSION_BUS_ADDRESS` required).
+- **Unavailable Keyring:** Fails safely with `SecureStorageUnavailable` and never writes plaintext token files to disk. In interactive mode, users may opt into RAM-only session tokens.
+- **Logout:** Clears local keyring and in-memory session state. Because `anviksha-api` verifies stateless OIDC JWTs until `exp`, ANVIKSHA explicitly reports that **server-side JWT revocation is not implemented**.
+
+---
+
+## 5. Workflows, Error Handling & Capability Boundaries
+
+- **Case Management:** `anviksha cases list`, `show --id <CASE_ID>`, `create --id ... --code ... --title ...`, or via **Settings -> Case Management**. Search submission always requires an explicitly authorized case (`--case` in CLI mode or interactive case selection).
+- **Option 1 — Normal Search:** Dispatches `POST /api/v1/cases/{case_id}/investigations` with `mode = "normal_search"` for `phone_number`, `email`, `username`, `profile_url`, and `post_url`; renders `investigation_id`, `request_id`, `connector_reports`, and findings preserving `VERIFIED`, `OBSERVED`, `NOT_FOUND`, `RESTRICTED`, and `UNAVAILABLE`.
+- **Option 2 — Deep Search:** Checks `BackendCapabilities::deep_scope` before submission. Because REST API v1 does not yet expose post/comment/engagement/archive connectors, unsupported Deep Search scopes are rejected clearly and **never silently downgraded** to Normal Search.
+- **Option 3 — Advanced Deep Search:** Checks `BackendCapabilities::advanced_scope`. `KnownCveIntelligence` dispatches `mode = "advanced_deep_search"` strictly for validated `CVE-YYYY-NNNN` targets; unsupported correlation, DNS/RDAP infrastructure, passive attack-surface, and relationship graph scopes fail honestly without substitution.
+- **Option 4 — Settings:** Queries `GET /api/v1/health` and `session_status`. Remote `database_status` comes strictly from the API response; remote `evidence_storage_status` and `connector_statuses` report `NOT_EXPOSED` rather than inferring from local config.
+- **API Errors Handled:** `401`, `403`, `404`, `408`, `429`, `500`, transport timeouts, connection refused, `REDIRECT_BLOCKED`, and `RESPONSE_TOO_LARGE`.
+
+---
+
+## 6. Testing & Known Limitations
+
+Run tests inside WSL2 Ubuntu (`/mnt/d/ANVIKSHA/backend`):
+```bash
+cargo test -p anviksha-cli
+```
+
+**Known Limitations:**
+- Desktop keyring persistence requires an unlocked Freedesktop Secret Service (`secret-tool` + D-Bus session); headless environments must re-authenticate or use ephemeral interactive memory sessions.
+- Refresh tokens are only supported when the configured OIDC provider issues one; otherwise expired sessions prompt for browser PKCE re-login.
+- Deep Search scopes and most Advanced Search scopes (except `KnownCveIntelligence` for CVE IDs) await dedicated backend connectors/endpoints and fail closed rather than downgrading.

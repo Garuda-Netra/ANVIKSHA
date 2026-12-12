@@ -1,0 +1,30 @@
+[package]
+name = "anviksha-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "anviksha"
+path = "src/main.rs"
+
+[dependencies]
+anviksha-api.workspace = true
+anviksha-config.workspace = true
+anviksha-connectors.workspace = true
+anviksha-core.workspace = true
+anviksha-engine.workspace = true
+anviksha-reports.workspace = true
+anviksha-security.workspace = true
+base64.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+http.workspace = true
+jsonwebtoken.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "anviksha-maltego"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anviksha-core.workspace = true
+anviksha-intel.workspace = true

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="ANVIKSHA Emblem">
+  <circle cx="32" cy="32" r="29" stroke="#8C6239" stroke-width="2" fill="#FAF4E6" />
+  <circle cx="32" cy="32" r="24" stroke="#B6892B" stroke-width="1" stroke-dasharray="3 2" />
+  <path d="M12 32C17.5 22.5 24.5 18 32 18C39.5 18 46.5 22.5 52 32C46.5 41.5 39.5 46 32 46C24.5 46 17.5 41.5 12 32Z" stroke="#231914" stroke-width="2" fill="#F4ECD8" />
+  <circle cx="32" cy="32" r="7" stroke="#8C6239" stroke-width="2" fill="#B6892B" fill-opacity="0.25" />
+  <circle cx="32" cy="32" r="2.5" fill="#231914" />
+</svg>

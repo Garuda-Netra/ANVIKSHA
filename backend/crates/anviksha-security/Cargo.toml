@@ -1,0 +1,9 @@
+[package]
+name = "anviksha-security"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anviksha-core.workspace = true
+anviksha-config.workspace = true
