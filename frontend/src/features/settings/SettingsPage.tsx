@@ -10,16 +10,14 @@ import {
 import { ConnectorStatusBadge } from '../../design-system/EpistemicBadges';
 import { ManuscriptButton } from '../../design-system/FormControls';
 import { ManuscriptSeal } from '../../design-system/ManuscriptSeal';
-import { useAuthSession } from '../../hooks';
+import { useApiClient } from '../../hooks';
 import type {
   DeepConnectorCapabilitiesDto,
   HealthResponseDto,
 } from '../../types/api';
-import { formatRoleLabel } from '../../types/rbac';
-import { formatUtcDate } from '../shared/validation';
 
 export function SettingsPage() {
-  const { config, auth, api, refreshSession, logout } = useAuthSession();
+  const { config, api } = useApiClient();
 
   const [health, setHealth] = useState<HealthResponseDto | null>(null);
   const [connectors, setConnectors] = useState<DeepConnectorCapabilitiesDto[]>([]);
@@ -68,7 +66,7 @@ export function SettingsPage() {
       <PageHeader
         sanskritLabel="विन्यास एवं स्थिति · Option 4"
         title="System Settings & Diagnostics"
-        subtitle="Inspects live backend health, connector statuses, OIDC session state, and runtime boundaries. API secrets, passwords, and bearer tokens are strictly redacted or omitted."
+        subtitle="Inspects live backend health, connector statuses, and runtime boundaries. API secrets and database credentials are strictly redacted or omitted."
         actions={
           <ManuscriptButton
             variant="secondary"
@@ -84,69 +82,11 @@ export function SettingsPage() {
 
       <div className="grid gap-5 lg:grid-cols-2">
         <ManuscriptCard
-          title="Authenticated Investigator Session"
-          badge={
-            <ManuscriptSeal
-              label={auth.session ? formatRoleLabel(auth.session.role) : 'UNAUTHENTICATED'}
-              tone="gold"
-            />
-          }
+          title="Local Workstation Access Boundary"
+          badge={<ManuscriptSeal label="127.0.0.1 LOOPBACK" tone="gold" />}
         >
-          <dl className="grid gap-2.5 text-xs sm:grid-cols-2">
-            <div>
-              <dt className="font-semibold text-[#5C4838] uppercase">Investigator ID</dt>
-              <dd className="font-forensic-mono mt-0.5 text-[#231914]">
-                {auth.session?.investigator_id ?? '—'}
-              </dd>
-            </div>
-            <div>
-              <dt className="font-semibold text-[#5C4838] uppercase">Username</dt>
-              <dd className="font-forensic-mono mt-0.5 text-[#231914]">
-                {auth.session?.username ?? '—'}
-              </dd>
-            </div>
-            <div>
-              <dt className="font-semibold text-[#5C4838] uppercase">Session Mode</dt>
-              <dd className="font-forensic-mono mt-0.5 text-[#231914]">
-                {auth.mode ?? 'None'}
-              </dd>
-            </div>
-            <div>
-              <dt className="font-semibold text-[#5C4838] uppercase">Token Storage</dt>
-              <dd className="font-forensic-mono mt-0.5 text-[#265C4B]">
-                In-memory heap only (0 storage keys)
-              </dd>
-            </div>
-            <div>
-              <dt className="font-semibold text-[#5C4838] uppercase">Observed Token Expiry</dt>
-              <dd className="font-forensic-mono mt-0.5 text-[#231914]">
-                {auth.expiresAtMs
-                  ? formatUtcDate(new Date(auth.expiresAtMs).toISOString())
-                  : 'Verified per request by server JWKS'}
-              </dd>
-            </div>
-            <div>
-              <dt className="font-semibold text-[#5C4838] uppercase">Authorized Cases</dt>
-              <dd className="font-forensic-mono mt-0.5 text-[#231914]">
-                {auth.session?.authorized_case_ids.length ?? 0} case(s)
-              </dd>
-            </div>
-          </dl>
-
-          <div className="mt-4 flex flex-wrap gap-2">
-            <ManuscriptButton
-              size="sm"
-              variant="secondary"
-              onClick={() => void refreshSession()}
-            >
-              Re-verify Session
-            </ManuscriptButton>
-            <ManuscriptButton size="sm" variant="danger" onClick={() => logout()}>
-              Clear Local Session
-            </ManuscriptButton>
-          </div>
-          <p className="mt-2 text-[11px] text-[#5C4838]">
-            Clearing local session wipes the in-memory bearer token cleanly. Because `anvikshad` validates stateless JWT expiration, upstream IdP session revocation is not performed unless the IdP provides end-session support.
+          <p className="text-xs leading-relaxed text-[#5C4838]">
+            ANVIKSHA runs in single-operator loopback mode without OIDC or browser session tokens. No tokens or credentials are persisted in browser storage.
           </p>
         </ManuscriptCard>
 
@@ -186,9 +126,9 @@ export function SettingsPage() {
               </dd>
             </div>
             <div>
-              <dt className="font-semibold text-[#5C4838] uppercase">OIDC PKCE Issuer</dt>
+              <dt className="font-semibold text-[#5C4838] uppercase">Workstation Auth</dt>
               <dd className="font-forensic-mono mt-0.5 truncate text-[#231914]">
-                {config.oidc ? config.oidc.issuerUrl : 'Not configured on build'}
+                Disabled (Loopback Only)
               </dd>
             </div>
             <div>

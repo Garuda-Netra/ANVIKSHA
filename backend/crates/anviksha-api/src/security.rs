@@ -215,7 +215,7 @@ pub async fn cors_allowlist_middleware(
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("Authorization, Content-Type, X-Request-Id"),
+            HeaderValue::from_static("Content-Type, X-Request-Id"),
         );
     }
 

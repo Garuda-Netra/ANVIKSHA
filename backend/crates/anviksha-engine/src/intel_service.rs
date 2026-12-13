@@ -893,6 +893,8 @@ impl InvestigationEngine {
         let mut enriched_findings =
             Vec::with_capacity(raw_findings.len().min(MAX_CASE_FINDINGS_READ));
         let mut snapshots = Vec::new();
+        let mut evidence_case_cache: std::collections::HashMap<String, Option<CaseId>> =
+            std::collections::HashMap::new();
 
         for (idx, finding) in raw_findings
             .into_iter()
@@ -923,6 +925,10 @@ impl InvestigationEngine {
                     },
                 ));
             }
+            evidence_case_cache.insert(
+                meta.evidence.evidence_id().as_str().to_owned(),
+                Some(meta.case_id.clone()),
+            );
 
             if !finding.evidence().has_captured_payload() {
                 enriched_findings.push(finding);
@@ -984,13 +990,29 @@ impl InvestigationEngine {
                     }
                     if let Ok(json_val) = serde_json::from_slice::<Value>(&buf) {
                         if let Some(snap_val) = json_val.get("structured_payload") {
-                            if let Ok(snap) =
+                            if let Ok(mut snap) =
                                 serde_json::from_value::<CollectionSnapshot>(snap_val.clone())
                             {
+                                rebind_snapshot_evidence_refs(
+                                    self.pool(),
+                                    case_id,
+                                    finding.evidence(),
+                                    &mut snap,
+                                    &mut evidence_case_cache,
+                                )
+                                .await?;
                                 snapshots.push(snap);
-                            } else if let Ok(hist) =
+                            } else if let Ok(mut hist) =
                                 serde_json::from_value::<HistoricalActivity>(snap_val.clone())
                             {
+                                rebind_single_evidence_ref(
+                                    self.pool(),
+                                    case_id,
+                                    finding.evidence(),
+                                    &mut hist.evidence,
+                                    &mut evidence_case_cache,
+                                )
+                                .await?;
                                 snapshots.push(wrap_historical_as_snapshot(&finding, hist));
                             } else if let Some(enriched) =
                                 enrich_finding_from_vault_json(&finding, snap_val)
@@ -1038,6 +1060,83 @@ fn wrap_historical_as_snapshot(finding: &Finding, hist: HistoricalActivity) -> C
         media_references: Vec::new(),
         historical_records: vec![hist],
         completeness: None,
+    }
+}
+
+/// Rebinds ephemeral connector-local evidence references inside a vaulted snapshot
+/// (for example `bsky-cap-...` generated before `EvidenceVault` persistence) to the
+/// SHA-256-verified parent finding evidence row while preserving existing same-case
+/// `evidence_metadata` IDs and rejecting any cross-case reference.
+async fn rebind_snapshot_evidence_refs(
+    pool: &anviksha_storage::DatabasePool,
+    case_id: &CaseId,
+    fallback_verified: &anviksha_core::EvidenceReference,
+    snap: &mut CollectionSnapshot,
+    cache: &mut std::collections::HashMap<String, Option<CaseId>>,
+) -> EngineResult<()> {
+    rebind_single_evidence_ref(pool, case_id, fallback_verified, &mut snap.evidence, cache).await?;
+    for post in &mut snap.posts {
+        rebind_single_evidence_ref(pool, case_id, fallback_verified, &mut post.evidence, cache)
+            .await?;
+    }
+    for comment in &mut snap.comments {
+        rebind_single_evidence_ref(
+            pool,
+            case_id,
+            fallback_verified,
+            &mut comment.evidence,
+            cache,
+        )
+        .await?;
+    }
+    for rev in &mut snap.revisions {
+        rebind_single_evidence_ref(pool, case_id, fallback_verified, &mut rev.evidence, cache)
+            .await?;
+    }
+    for hist in &mut snap.historical_records {
+        rebind_single_evidence_ref(pool, case_id, fallback_verified, &mut hist.evidence, cache)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn rebind_single_evidence_ref(
+    pool: &anviksha_storage::DatabasePool,
+    case_id: &CaseId,
+    fallback_verified: &anviksha_core::EvidenceReference,
+    target: &mut anviksha_core::EvidenceReference,
+    cache: &mut std::collections::HashMap<String, Option<CaseId>>,
+) -> EngineResult<()> {
+    let target_id = target.evidence_id().as_str();
+    if target_id == fallback_verified.evidence_id().as_str() {
+        return Ok(());
+    }
+
+    let owner_case = if let Some(cached) = cache.get(target_id) {
+        cached.clone()
+    } else {
+        let fetched = match EvidenceMetadataRepository::get_by_id(pool, target.evidence_id()).await
+        {
+            Ok(meta) => Some(meta.case_id),
+            Err(StorageError::RecordNotFound { .. }) => None,
+            Err(err) => return Err(EngineError::StorageFailed(err)),
+        };
+        cache.insert(target_id.to_owned(), fetched.clone());
+        fetched
+    };
+
+    match owner_case {
+        Some(ref existing_case) if existing_case == case_id => Ok(()),
+        Some(existing_case) => Err(EngineError::IntelFailed(
+            anviksha_intel::IntelError::CrossCaseBoundaryViolation {
+                expected_case: case_id.as_str().to_owned(),
+                actual_case: existing_case.as_str().to_owned(),
+            },
+        )),
+        None => {
+            *target = fallback_verified.clone();
+            Ok(())
+        }
     }
 }
 

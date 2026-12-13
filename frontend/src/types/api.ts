@@ -1,9 +1,3 @@
-export type InvestigatorRole =
-  | 'ADMIN'
-  | 'LEAD_INVESTIGATOR'
-  | 'ANALYST'
-  | 'AUDITOR';
-
 export type FindingStatus =
   | 'VERIFIED'
   | 'OBSERVED'
@@ -100,14 +94,6 @@ export interface HealthResponseDto {
   service: string;
   version: string;
   database_status: 'healthy' | 'unavailable' | string;
-}
-
-export interface SessionIdentityResponseDto {
-  investigator_id: string;
-  username: string;
-  role: InvestigatorRole;
-  active: boolean;
-  authorized_case_ids: string[];
 }
 
 export interface CreateCaseRequestDto {

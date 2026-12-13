@@ -71,9 +71,6 @@ pub fn error_envelope(
 /// Sanitized API-layer error categories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
-    Unauthenticated {
-        message: &'static str,
-    },
     Forbidden {
         message: &'static str,
     },
@@ -100,9 +97,6 @@ pub enum ApiError {
 impl ApiError {
     pub fn into_response_with_id(self, request_id: &RequestId) -> Response {
         match self {
-            Self::Unauthenticated { message } => {
-                error_envelope(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", message, request_id)
-            }
             Self::Forbidden { message } => {
                 error_envelope(StatusCode::FORBIDDEN, "FORBIDDEN", message, request_id)
             }
@@ -209,8 +203,8 @@ impl From<SecurityError> for ApiError {
     fn from(err: SecurityError) -> Self {
         match err {
             SecurityError::MissingAccessContext | SecurityError::InvalidAccessContext { .. } => {
-                Self::Unauthenticated {
-                    message: "authentication credentials are missing, invalid, or expired",
+                Self::Forbidden {
+                    message: "internal policy execution context is missing or invalid",
                 }
             }
             SecurityError::AuthorizationDenied { .. } => Self::Forbidden {

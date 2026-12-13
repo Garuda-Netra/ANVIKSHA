@@ -16,7 +16,6 @@ pub mod database;
 pub mod environment;
 pub mod error;
 pub mod logging;
-pub mod oidc;
 pub mod secrets;
 pub mod server;
 pub mod storage;
@@ -27,19 +26,13 @@ pub use environment::{
     load_from_pairs, load_from_process_env, ENV_APP_ENV, ENV_CENSYS_API_ID, ENV_CENSYS_API_SECRET,
     ENV_DATABASE_URL, ENV_EVIDENCE_MAX_CAPTURE_BYTES, ENV_EVIDENCE_STORAGE_PATH, ENV_GITHUB_TOKEN,
     ENV_HIBP_API_KEY, ENV_LOG_FORMAT, ENV_LOG_LEVEL, ENV_MASTODON_ACCESS_TOKEN,
-    ENV_MASTODON_ALLOWED_INSTANCES, ENV_MASTODON_INSTANCE, ENV_NVD_API_KEY, ENV_OIDC_ALLOWED_ALGS,
-    ENV_OIDC_AUDIENCE, ENV_OIDC_CLOCK_SKEW_SECS, ENV_OIDC_DISCOVERY_URL, ENV_OIDC_ISSUER_URL,
-    ENV_OIDC_JWKS_CACHE_TTL_SECS, ENV_OIDC_JWKS_MAX_KEYS, ENV_OIDC_JWKS_MIN_REFRESH_SECS,
-    ENV_OIDC_JWKS_URL, ENV_PREFIX, ENV_PROXY_URL, ENV_REDDIT_CLIENT_ID, ENV_REDDIT_CLIENT_SECRET,
-    ENV_REDDIT_ENABLED, ENV_REDDIT_REDIRECT_URI, ENV_REDDIT_USER_AGENT, ENV_SERVER_HOST,
-    ENV_SERVER_PORT, ENV_SHODAN_API_KEY, ENV_VIRUSTOTAL_API_KEY, ENV_YOUTUBE_API_KEY,
+    ENV_MASTODON_ALLOWED_INSTANCES, ENV_MASTODON_INSTANCE, ENV_NVD_API_KEY, ENV_PREFIX,
+    ENV_PROXY_URL, ENV_REDDIT_CLIENT_ID, ENV_REDDIT_CLIENT_SECRET, ENV_REDDIT_ENABLED,
+    ENV_REDDIT_REDIRECT_URI, ENV_REDDIT_USER_AGENT, ENV_SERVER_HOST, ENV_SERVER_PORT,
+    ENV_SHODAN_API_KEY, ENV_VIRUSTOTAL_API_KEY, ENV_YOUTUBE_API_KEY,
 };
 pub use error::{ConfigError, ConfigResult};
 pub use logging::{LogFormat, LogLevel, LoggingConfig};
-pub use oidc::{
-    OidcConfig, OidcConfigSpec, OidcSigningAlgorithm, DEFAULT_JWKS_CACHE_TTL_SECS,
-    DEFAULT_JWKS_MAX_KEYS, DEFAULT_JWKS_MIN_REFRESH_SECS, DEFAULT_OIDC_CLOCK_SKEW_SECS,
-};
 pub use secrets::{ConnectorCredentials, SecretString};
 pub use server::{ServerConfig, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT};
 pub use storage::{
@@ -382,77 +375,25 @@ mod tests {
     }
 
     #[test]
-    fn oidc_configuration_validates_https_algorithms_and_partial_settings() {
-        // Production rejects http:// OIDC URLs.
-        let prod_http = load_from_pairs(kv(&[
-            ("ANVIKSHA_ENV", "production"),
-            (
-                "ANVIKSHA_DATABASE_URL",
-                "postgres://user:pw@db.internal:5432/db",
-            ),
-            ("ANVIKSHA_EVIDENCE_STORAGE_PATH", "/var/lib/anviksha/vault"),
-            (
-                "ANVIKSHA_OIDC_ISSUER_URL",
-                "http://idp.internal/realms/anviksha",
-            ),
-            ("ANVIKSHA_OIDC_AUDIENCE", "anviksha-api"),
-            ("ANVIKSHA_OIDC_JWKS_URL", "https://idp.internal/jwks"),
-        ]));
-        assert!(matches!(
-            prod_http,
-            Err(ConfigError::InvalidValue {
-                field: "oidc.issuer_url",
-                ..
-            })
-        ));
+    fn non_loopback_server_host_is_rejected() {
+        for allowed in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+            let cfg = load_from_pairs(kv(&[("ANVIKSHA_SERVER_HOST", allowed)]))
+                .expect("loopback host should be permitted");
+            assert_eq!(cfg.server.host(), allowed);
+        }
 
-        // Rejects unsigned `none` algorithm.
-        let bad_alg = load_from_pairs(kv(&[
-            ("ANVIKSHA_OIDC_ISSUER_URL", "https://idp.example.org"),
-            ("ANVIKSHA_OIDC_AUDIENCE", "anviksha-api"),
-            ("ANVIKSHA_OIDC_JWKS_URL", "https://idp.example.org/jwks"),
-            ("ANVIKSHA_OIDC_ALLOWED_ALGS", "none"),
-        ]));
-        assert!(matches!(
-            bad_alg,
-            Err(ConfigError::InvalidValue {
-                field: "oidc.allowed_algorithms",
-                ..
-            })
-        ));
-
-        // Partial OIDC vars fail cleanly instead of guessing defaults.
-        let partial = load_from_pairs(kv(&[(
-            "ANVIKSHA_OIDC_ISSUER_URL",
-            "https://idp.example.org",
-        )]));
-        assert!(matches!(partial, Err(ConfigError::MissingRequired { .. })));
-
-        // Valid production OIDC parses and preserves bounds.
-        let valid = load_from_pairs(kv(&[
-            ("ANVIKSHA_ENV", "production"),
-            (
-                "ANVIKSHA_DATABASE_URL",
-                "postgres://user:pw@db.internal:5432/db",
-            ),
-            ("ANVIKSHA_EVIDENCE_STORAGE_PATH", "/var/lib/anviksha/vault"),
-            ("ANVIKSHA_OIDC_ISSUER_URL", "https://idp.example.org/"),
-            ("ANVIKSHA_OIDC_AUDIENCE", "anviksha-api"),
-            (
-                "ANVIKSHA_OIDC_JWKS_URL",
-                "https://idp.example.org/.well-known/jwks.json",
-            ),
-            ("ANVIKSHA_OIDC_ALLOWED_ALGS", "RS256,EdDSA"),
-            ("ANVIKSHA_OIDC_CLOCK_SKEW_SECS", "45"),
-        ]))
-        .expect("valid prod oidc");
-        let oidc = valid.oidc.as_ref().expect("oidc present");
-        assert_eq!(oidc.issuer_url(), "https://idp.example.org");
-        assert_eq!(oidc.clock_skew_secs(), 45);
-        assert_eq!(
-            oidc.allowed_algorithms(),
-            &[OidcSigningAlgorithm::Rs256, OidcSigningAlgorithm::EdDsa]
-        );
+        for rejected in ["0.0.0.0", "::", "192.168.1.50", "api.example.org"] {
+            let err = load_from_pairs(kv(&[("ANVIKSHA_SERVER_HOST", rejected)]))
+                .expect_err("non-loopback bind host must be rejected when auth is removed");
+            assert!(matches!(
+                err,
+                ConfigError::InvalidValue {
+                    field: "server.host",
+                    env_var: Some("ANVIKSHA_SERVER_HOST"),
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

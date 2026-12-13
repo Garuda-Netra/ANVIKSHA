@@ -13,7 +13,7 @@ import {
 } from '../../design-system/EpistemicBadges';
 import { ManuscriptButton } from '../../design-system/FormControls';
 import { ManuscriptSeal } from '../../design-system/ManuscriptSeal';
-import { useActiveCase, useAuthSession } from '../../hooks';
+import { useActiveCase, useApiClient } from '../../hooks';
 import type {
   DeepConnectorCapabilitiesDto,
   FindingResponseDto,
@@ -22,7 +22,6 @@ import type {
   UnifiedTimelineResponseDto,
 } from '../../types/api';
 import type { NavSectionId } from '../../types/identity';
-import { formatRoleLabel, roleHasPermission } from '../../types/rbac';
 import { formatUtcDate } from '../shared/validation';
 
 export function DashboardPage({
@@ -30,7 +29,7 @@ export function DashboardPage({
 }: {
   onNavigate: (page: NavSectionId) => void;
 }) {
-  const { auth, api } = useAuthSession();
+  const { api } = useApiClient();
   const { cases, activeCase } = useActiveCase();
 
   const [health, setHealth] = useState<HealthResponseDto | null>(null);
@@ -100,8 +99,6 @@ export function DashboardPage({
     void loadDashboard();
   }, [loadDashboard]);
 
-  const canInvestigate = roleHasPermission(auth.session?.role, 'INVESTIGATION_MANAGE');
-
   const statusCounts = findings.reduce<Record<string, number>>((acc, item) => {
     acc[item.status] = (acc[item.status] ?? 0) + 1;
     return acc;
@@ -112,7 +109,7 @@ export function DashboardPage({
       <PageHeader
         sanskritLabel="अन्वीक्षा · Operational Overview"
         title="Investigation Workspace Dashboard"
-        subtitle="Real-time view of authenticated session authority, API & database health, authorized case scope, and connector readiness. No synthetic counts are generated."
+        subtitle="Real-time view of local loopback API & database health, active case scope, and connector readiness. No synthetic counts are generated."
         actions={
           <ManuscriptButton variant="secondary" onClick={() => void loadDashboard()}>
             Refresh Telemetry
@@ -154,25 +151,20 @@ export function DashboardPage({
         </ManuscriptCard>
 
         <ManuscriptCard
-          title="Authenticated Investigator"
-          badge={
-            <ManuscriptSeal
-              label={auth.session ? formatRoleLabel(auth.session.role) : 'UNAUTHENTICATED'}
-              tone="gold"
-            />
-          }
+          title="Workstation Mode"
+          badge={<ManuscriptSeal label="LOCAL LOOPBACK" tone="gold" />}
         >
-          <p className="text-xs text-[#5C4838]">Principal</p>
+          <p className="text-xs text-[#5C4838]">Access Boundary</p>
           <p className="mt-1 truncate text-lg font-semibold text-[#231914]">
-            {auth.session?.username ?? '—'}
+            Unauthenticated
           </p>
           <p className="font-forensic-mono mt-2 truncate text-xs text-[#5C4838]">
-            {auth.session?.investigator_id ?? '—'}
+            Bound to 127.0.0.1 only
           </p>
         </ManuscriptCard>
 
         <ManuscriptCard
-          title="Authorized Cases"
+          title="Registered Cases"
           badge={<ManuscriptSeal label={`${cases.length} LOADED`} tone="neutral" />}
         >
           <p className="text-xs text-[#5C4838]">Selected active boundary</p>
@@ -229,23 +221,23 @@ export function DashboardPage({
       <div className="mt-6 grid gap-5 lg:grid-cols-2">
         <ManuscriptCard
           title="Quick Investigator Actions"
-          subtitle="Workflows enforce backend PolicyEngine RBAC and case membership boundaries"
+          subtitle="All investigation workflows are isolated by active case ID"
         >
           <div className="grid gap-2.5 sm:grid-cols-2">
             <ManuscriptButton
-              disabled={!activeCase || !canInvestigate}
+              disabled={!activeCase}
               onClick={() => onNavigate('normal-search')}
             >
               Run Normal Search
             </ManuscriptButton>
             <ManuscriptButton
-              disabled={!activeCase || !canInvestigate}
+              disabled={!activeCase}
               onClick={() => onNavigate('deep-search')}
             >
               Run Deep Search
             </ManuscriptButton>
             <ManuscriptButton
-              disabled={!activeCase || !canInvestigate}
+              disabled={!activeCase}
               variant="secondary"
               onClick={() => onNavigate('advanced-search')}
             >
@@ -259,11 +251,6 @@ export function DashboardPage({
               Inspect Intelligence Graph
             </ManuscriptButton>
           </div>
-          {!canInvestigate ? (
-            <p className="mt-3 text-xs text-[#8B261D]">
-              Read-only role ({auth.session?.role}): investigation dispatch and case creation are disabled by PolicyEngine. Viewing findings, graph, timeline, and cached reports remains permitted within authorized cases.
-            </p>
-          ) : null}
         </ManuscriptCard>
 
         <ManuscriptCard
@@ -329,7 +316,7 @@ export function DashboardPage({
       <div className="mt-6">
         <CapabilityBoundaryNotice
           title="Server Audit Trail & Admin Provisioning Scope"
-          summary="ANVIKSHA persists immutable audit records in SQLite/PostgreSQL for authentication, case grants, investigations, and relationship reviews. A dedicated HTTP /api/v1/audit query endpoint and web user-provisioning UI are not exposed on REST API v1 and remain managed on the backend CLI/database layer."
+          summary="ANVIKSHA persists immutable audit records in SQLite/PostgreSQL for case creation, investigations, report generation, and relationship reviews. A dedicated HTTP /api/v1/audit query endpoint is not exposed on REST API v1 and remains inspected directly via the storage layer."
           statusLabel="SERVER-SIDE AUDIT PERSISTENCE"
         />
       </div>

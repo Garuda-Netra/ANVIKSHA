@@ -34,15 +34,6 @@ pub struct HealthResponseDto {
     pub database_status: &'static str,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionIdentityResponseDto {
-    pub investigator_id: String,
-    pub username: String,
-    pub role: &'static str,
-    pub active: bool,
-    pub authorized_case_ids: Vec<String>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateCaseRequestDto {

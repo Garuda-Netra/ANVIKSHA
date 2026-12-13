@@ -7,14 +7,21 @@ use std::sync::Arc;
 
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
+use anviksha_core::{CaseId, InvestigatorId, InvestigatorIdentity, InvestigatorRole, Timestamp};
 use anviksha_engine::InvestigationEngine;
 use anviksha_evidence::CustodyLedger;
-use anviksha_security::PolicyEngine;
-use anviksha_storage::DatabasePool;
+use anviksha_security::{
+    AccessContext, AuthenticatedActor, AuthenticationOutcome, PolicyEngine, RequestOrigin,
+};
+use anviksha_storage::{DatabasePool, InvestigatorRepository, StorageError};
 
-use crate::auth::{AuthProvider, ProductionUnconfiguredAuthProvider};
 use crate::dto::GeneratedReportResponseDto;
+use crate::error::ApiError;
 use crate::security::ApiSecurityConfig;
+
+pub const LOCAL_OPERATOR_ID: &str = "inv-local-operator";
+pub const LOCAL_OPERATOR_USERNAME: &str = "local_operator";
+pub const LOCAL_OPERATOR_DISPLAY_NAME: &str = "Local Workstation Investigator";
 
 const MAX_CACHED_REPORTS: usize = 256;
 
@@ -55,7 +62,6 @@ pub struct ApiState {
     pub(crate) pool: DatabasePool,
     pub(crate) engine: Arc<InvestigationEngine>,
     pub(crate) policy: PolicyEngine,
-    pub(crate) auth: Arc<dyn AuthProvider>,
     pub(crate) security: ApiSecurityConfig,
     pub(crate) concurrency_limiter: Arc<Semaphore>,
     pub(crate) custody_ledger: Arc<Mutex<CustodyLedger>>,
@@ -77,7 +83,7 @@ impl fmt::Debug for ApiState {
 }
 
 impl ApiState {
-    /// Creates application state defaulting to fail-closed production authentication.
+    /// Creates unauthenticated local workstation application state.
     pub fn new(
         pool: DatabasePool,
         engine: Arc<InvestigationEngine>,
@@ -89,7 +95,6 @@ impl ApiState {
             pool,
             engine,
             policy,
-            auth: Arc::new(ProductionUnconfiguredAuthProvider),
             security,
             concurrency_limiter: Arc::new(Semaphore::new(permits)),
             custody_ledger: Arc::new(Mutex::new(CustodyLedger::new())),
@@ -98,13 +103,52 @@ impl ApiState {
         }
     }
 
-    /// Replaces the authentication provider (e.g. a future OIDC/JWT verifier or `#[cfg(test)]` mock).
-    pub fn with_auth_provider(mut self, auth: Arc<dyn AuthProvider>) -> Self {
-        self.auth = auth;
-        self
-    }
-
     pub fn security(&self) -> &ApiSecurityConfig {
         &self.security
+    }
+
+    /// Canonical local investigator identity used for database foreign keys and audit trails.
+    pub fn local_operator_identity() -> Result<InvestigatorIdentity, ApiError> {
+        let id = InvestigatorId::new(LOCAL_OPERATOR_ID)?;
+        Ok(InvestigatorIdentity::new(
+            id,
+            LOCAL_OPERATOR_USERNAME,
+            Some(LOCAL_OPERATOR_DISPLAY_NAME),
+            InvestigatorRole::Admin,
+            true,
+        )?)
+    }
+
+    /// Ensures the canonical local investigator record exists in the database so foreign keys
+    /// for cases, investigations, findings, evidence, and audit events remain valid without login.
+    pub async fn ensure_local_operator(&self) -> Result<InvestigatorId, ApiError> {
+        let identity = Self::local_operator_identity()?;
+        match InvestigatorRepository::get_by_id(&self.pool, identity.id()).await {
+            Ok(_) => Ok(identity.id().clone()),
+            Err(StorageError::RecordNotFound { .. }) => {
+                let now = Timestamp::now_utc()?;
+                match InvestigatorRepository::create(&self.pool, &identity, now).await {
+                    Ok(()) | Err(StorageError::DuplicateRecord { .. }) => Ok(identity.id().clone()),
+                    Err(err) => Err(err.into()),
+                }
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Constructs an internal execution context scoped to the requested case IDs.
+    pub fn local_access_context(
+        &self,
+        cases: impl IntoIterator<Item = CaseId>,
+    ) -> Result<AccessContext, ApiError> {
+        let identity = Self::local_operator_identity()?;
+        let now = Timestamp::now_utc()?;
+        Ok(AccessContext::new(
+            AuthenticatedActor::from_identity(identity),
+            AuthenticationOutcome::Authenticated,
+            cases,
+            RequestOrigin::Api,
+            now,
+        ))
     }
 }

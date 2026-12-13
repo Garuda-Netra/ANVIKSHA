@@ -7,7 +7,6 @@ use anviksha_core::{PLATFORM_NAME, PLATFORM_TAGLINE};
 use crate::database::{redact_url_credentials, split_host_optional_port, DatabaseConfig};
 use crate::error::{ConfigError, ConfigResult};
 use crate::logging::LoggingConfig;
-use crate::oidc::OidcConfig;
 use crate::secrets::{ConnectorCredentials, SecretString};
 use crate::server::ServerConfig;
 use crate::storage::EvidenceStorageConfig;
@@ -376,7 +375,6 @@ pub struct AppConfig {
     pub logging: LoggingConfig,
     pub proxy: Option<ProxyConfig>,
     pub credentials: ConnectorCredentials,
-    pub oidc: Option<OidcConfig>,
     pub mastodon: Option<MastodonConfig>,
     pub reddit: Option<RedditConfig>,
 }
@@ -392,7 +390,6 @@ impl AppConfig {
             logging: LoggingConfig::default(),
             proxy: None,
             credentials: ConnectorCredentials::default(),
-            oidc: None,
             mastodon: None,
             reddit: None,
         };
@@ -414,9 +411,6 @@ impl AppConfig {
         self.server.validate()?;
         self.storage.validate(is_prod)?;
         self.credentials.validate()?;
-        if let Some(ref oidc) = self.oidc {
-            oidc.validate(self.app.environment)?;
-        }
         if let Some(ref mastodon) = self.mastodon {
             mastodon.validate()?;
         }
@@ -456,12 +450,6 @@ impl AppConfig {
             .map(ProxyConfig::redacted_url)
             .unwrap_or_else(|| "disabled".to_owned());
 
-        let oidc_label = self
-            .oidc
-            .as_ref()
-            .map(|o| format!("enabled(issuer={})", o.issuer_url()))
-            .unwrap_or_else(|| "disabled(fail-closed)".to_owned());
-
         let reddit_label = match &self.reddit {
             Some(r) if r.enabled => "enabled",
             Some(_) => "disabled",
@@ -469,7 +457,7 @@ impl AppConfig {
         };
 
         format!(
-            "app={} env={} server={} db={} ({}) storage={} max_capture={}B log={}/{} proxy={} oidc={} reddit={} connector_credentials=[{}]",
+            "app={} env={} server={} db={} ({}) storage={} max_capture={}B log={}/{} proxy={} reddit={} connector_credentials=[{}]",
             self.app.name,
             self.app.environment,
             self.server.bind_display(),
@@ -480,7 +468,6 @@ impl AppConfig {
             self.logging.level,
             self.logging.format.as_str(),
             proxy_label,
-            oidc_label,
             reddit_label,
             connectors_label
         )

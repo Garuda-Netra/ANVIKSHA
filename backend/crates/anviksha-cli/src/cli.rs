@@ -36,9 +36,7 @@ pub enum CliCommand {
         #[arg(long, value_enum)]
         section: Option<SettingsSectionArg>,
     },
-    /// Authenticate or inspect active OIDC session (`login`, `status`, `logout`).
-    Auth(AuthArgs),
-    /// List, inspect, or create authorized investigation cases.
+    /// List, inspect, or create investigation cases.
     Cases(CasesArgs),
     /// Run cross-platform correlation, inspect entities/relationships, review edges, and view timelines.
     Intel(IntelArgs),
@@ -117,27 +115,6 @@ pub enum IntelCommand {
     },
 }
 
-/// Non-interactive OIDC authentication subcommands.
-#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
-pub struct AuthArgs {
-    #[command(subcommand)]
-    pub action: AuthCommand,
-}
-
-#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
-pub enum AuthCommand {
-    /// Start OIDC Authorization Code Flow with PKCE via system browser.
-    Login {
-        /// Store tokens only in process memory (not applicable across standalone invocations).
-        #[arg(long, default_value_t = false)]
-        no_keyring: bool,
-    },
-    /// Inspect non-secret session & trusted investigator identity status.
-    Status,
-    /// Clear locally stored OIDC credentials.
-    Logout,
-}
-
 /// Non-interactive case management subcommands.
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct CasesArgs {
@@ -147,14 +124,14 @@ pub struct CasesArgs {
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum CasesCommand {
-    /// List cases accessible to the authenticated investigator.
+    /// List cases registered in the investigation backend.
     List,
-    /// Fetch and verify details for a specific authorized case ID.
+    /// Fetch and verify details for a specific case ID.
     Show {
         #[arg(long)]
         id: String,
     },
-    /// Create a new case (requires LeadInvestigator or Admin role).
+    /// Create a new case.
     Create {
         #[arg(long)]
         id: String,
@@ -247,7 +224,7 @@ pub enum SettingsSectionArg {
 impl CliCommand {
     pub const fn corresponding_main_option(&self) -> Option<MainMenuOption> {
         match self {
-            Self::Interactive | Self::Auth(_) | Self::Cases(_) | Self::Intel(_) => None,
+            Self::Interactive | Self::Cases(_) | Self::Intel(_) => None,
             Self::NormalSearch(_) => Some(MainMenuOption::NormalSearch),
             Self::DeepSearch(_) => Some(MainMenuOption::DeepSearch),
             Self::AdvancedSearch(_) => Some(MainMenuOption::AdvancedDeepSearch),

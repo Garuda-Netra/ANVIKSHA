@@ -1,15 +1,13 @@
 import { useState, type ReactNode } from 'react';
 import emblemUrl from '../assets/manuscript-emblem.svg';
 import { NavIcon } from '../components/NavIcons';
-import { ManuscriptButton } from '../design-system/FormControls';
 import { ManuscriptSeal } from '../design-system/ManuscriptSeal';
-import { useActiveCase, useAuthSession } from '../hooks';
+import { useActiveCase } from '../hooks';
 import {
   ANVIKSHA_IDENTITY,
   NAV_ITEMS,
   type NavSectionId,
 } from '../types/identity';
-import { formatRoleLabel } from '../types/rbac';
 
 export function AppShell({
   activePage,
@@ -20,7 +18,6 @@ export function AppShell({
   onNavigate: (page: NavSectionId) => void;
   children: ReactNode;
 }) {
-  const { auth, logout } = useAuthSession();
   const { cases, activeCaseId, selectCase } = useActiveCase();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -99,26 +96,12 @@ export function AppShell({
 
         <div className="border-t border-[#C2AC84] bg-[#EADEC4]/50 p-4 text-xs">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold text-[#231914]">
-              {auth.session?.username ?? 'Investigator'}
-            </span>
-            {auth.session ? (
-              <ManuscriptSeal label={formatRoleLabel(auth.session.role)} tone="gold" />
-            ) : null}
+            <span className="font-semibold text-[#231914]">Local Workstation</span>
+            <ManuscriptSeal label="LOOPBACK" tone="gold" />
           </div>
           <p className="font-forensic-mono mt-1 truncate text-[11px] text-[#5C4838]">
-            ID: {auth.session?.investigator_id ?? '—'}
+            Bound to 127.0.0.1 (Unauthenticated)
           </p>
-          <div className="mt-3">
-            <ManuscriptButton
-              size="sm"
-              variant="secondary"
-              className="w-full"
-              onClick={() => logout('Signed out. In-memory session token cleared.')}
-            >
-              Sign Out
-            </ManuscriptButton>
-          </div>
         </div>
       </aside>
 
@@ -149,9 +132,7 @@ export function AppShell({
                 className="rounded border border-[#C2AC84] bg-[#FFFDF8] px-2.5 py-1.5 text-xs font-medium text-[#231914] focus:border-[#8C6239]"
               >
                 <option value="">
-                  {cases.length > 0
-                    ? '-- Select Authorized Case --'
-                    : '-- No Authorized Cases --'}
+                  {cases.length > 0 ? '-- Select Case --' : '-- No Cases Found --'}
                 </option>
                 {cases.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -163,7 +144,7 @@ export function AppShell({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <ManuscriptSeal label="EPHEMERAL MEMORY SESSION" tone="verified" />
+            <ManuscriptSeal label="LOCALHOST MODE" tone="verified" />
           </div>
         </header>
 

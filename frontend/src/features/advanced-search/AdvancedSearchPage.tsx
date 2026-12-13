@@ -15,7 +15,7 @@ import {
   ManuscriptSelect,
 } from '../../design-system/FormControls';
 import { ManuscriptSeal } from '../../design-system/ManuscriptSeal';
-import { useActiveCase, useAuthSession } from '../../hooks';
+import { useActiveCase, useApiClient } from '../../hooks';
 import type {
   AdvancedInputKind,
   IntelQueryKind,
@@ -24,7 +24,6 @@ import type {
   RunCorrelationResponseDto,
 } from '../../types/api';
 import type { NavSectionId } from '../../types/identity';
-import { roleHasPermission } from '../../types/rbac';
 import { FindingsTable } from '../shared/FindingsTable';
 import { RequireActiveCase } from '../shared/RequireActiveCase';
 import {
@@ -48,9 +47,8 @@ export function AdvancedSearchPage({
 }: {
   onNavigate: (page: NavSectionId) => void;
 }) {
-  const { auth, api } = useAuthSession();
+  const { api } = useApiClient();
   const { activeCase } = useActiveCase();
-  const canManage = roleHasPermission(auth.session?.role, 'INVESTIGATION_MANAGE');
 
   const [inputKind, setInputKind] = useState<AdvancedInputKind>('cve_id');
   const [inputValue, setInputValue] = useState('');
@@ -232,10 +230,7 @@ export function AdvancedSearchPage({
 
         <div className="mt-4 flex flex-wrap items-center gap-3">
           {!runningSearch ? (
-            <ManuscriptButton
-              disabled={!canManage}
-              onClick={() => void handleRunAdvancedSearch()}
-            >
+            <ManuscriptButton onClick={() => void handleRunAdvancedSearch()}>
               Run Advanced Lookup
             </ManuscriptButton>
           ) : (
@@ -281,7 +276,7 @@ export function AdvancedSearchPage({
 
           <div className="mt-4 flex flex-wrap gap-2">
             <ManuscriptButton
-              disabled={!canManage || correlating}
+              disabled={correlating}
               onClick={() => void handleCorrelate()}
             >
               {correlating ? 'Running Correlation...' : 'Run Case Correlation'}

@@ -1,4 +1,4 @@
-//! Investigation, case management, and authentication workflows for `anviksha-cli`.
+//! Investigation, case management, and intelligence workflows for `anviksha-cli`.
 
 use anviksha_core::CaseId;
 
@@ -12,8 +12,7 @@ use crate::backend::{
     DEEP_SEARCH_SCOPES,
 };
 use crate::cli::{
-    AuthArgs, AuthCommand, CasesArgs, CasesCommand, IntelArgs, IntelCommand, NormalSearchArgs,
-    ScopeTargetArgs,
+    CasesArgs, CasesCommand, IntelArgs, IntelCommand, NormalSearchArgs, ScopeTargetArgs,
 };
 use crate::error::{CliError, CliResult};
 use crate::menu::{parse_yes_no, MenuAction};
@@ -36,7 +35,7 @@ pub fn run_normal_search_interactive(
     backend: &dyn CliBackend,
 ) -> CliResult<WorkflowExit> {
     if backend.has_api_configured() {
-        match ensure_authenticated_and_case_interactive(term, backend)? {
+        match ensure_case_interactive(term, backend)? {
             Some(exit) => return Ok(exit),
             None => {}
         }
@@ -159,7 +158,7 @@ pub fn run_deep_search_interactive(
     term.write_line("  or an authorized archive explicitly confirms it.")?;
 
     if backend.has_api_configured() {
-        match ensure_authenticated_and_case_interactive(term, backend)? {
+        match ensure_case_interactive(term, backend)? {
             Some(exit) => return Ok(exit),
             None => {}
         }
@@ -368,7 +367,7 @@ pub fn run_advanced_search_interactive(
     )?;
 
     if backend.has_api_configured() {
-        match ensure_authenticated_and_case_interactive(term, backend)? {
+        match ensure_case_interactive(term, backend)? {
             Some(exit) => return Ok(exit),
             None => {}
         }
@@ -558,107 +557,6 @@ pub fn run_advanced_search_direct(
     render_outcome(term, &outcome)
 }
 
-/// Interactive authentication submenu (used inside Settings; keeps main menu strictly 4 options).
-pub fn run_auth_interactive(
-    term: &mut dyn TerminalSession,
-    backend: &dyn CliBackend,
-) -> CliResult<WorkflowExit> {
-    let items = [
-        MenuDisplayItem {
-            number: 1,
-            label: "Login via OIDC PKCE (System Browser)",
-            description: "Uses Authorization Code + S256 PKCE without password prompts",
-        },
-        MenuDisplayItem {
-            number: 2,
-            label: "Inspect Session & Trusted Investigator Identity",
-            description: "Displays DB-resolved identity, role, expiry, and keyring status",
-        },
-        MenuDisplayItem {
-            number: 3,
-            label: "Logout (Clear Local Credentials)",
-            description: "Clears local keyring/RAM tokens cleanly",
-        },
-    ];
-
-    loop {
-        let choice = match term.select_from_list("AUTHENTICATION & SESSION", &items, true) {
-            Ok(c) => c,
-            Err(CliError::InvalidSelection { reason }) => {
-                term.write_line(&format!("Error: {reason}"))?;
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-
-        match choice {
-            MenuAction::Back => return Ok(WorkflowExit::BackToMain),
-            MenuAction::Exit => return Ok(WorkflowExit::ExitApp),
-            MenuAction::Select(0) => {
-                let sess_info = backend.session_status();
-                let mut persist = sess_info.token_store_available;
-                if !persist {
-                    term.write_line(&format!(
-                        "Notice: OS credential store `{}` is unavailable on this host.",
-                        sess_info.token_store_backend
-                    ))?;
-                    let confirm = term.read_line(
-                        "Continue with ephemeral RAM-only session (no disk storage)? [y/N]: ",
-                    )?;
-                    if !matches!(parse_yes_no(&confirm), Ok(true)) {
-                        term.write_line("Login cancelled.")?;
-                        continue;
-                    }
-                    persist = false;
-                }
-
-                let mut url_printer = |url: &str, opened: bool| -> CliResult<()> {
-                    term.write_line("")?;
-                    if opened {
-                        term.write_line("Opened system browser for OIDC PKCE authentication.")?;
-                    } else {
-                        term.write_line("Open this URL in your browser to authenticate:")?;
-                    }
-                    term.write_line(&format!("  {url}"))?;
-                    term.write_line("Waiting for localhost loopback callback...")?;
-                    Ok(())
-                };
-
-                match backend.auth_login(persist, &mut url_printer) {
-                    Ok(view) => {
-                        term.write_line("Authentication succeeded.")?;
-                        render_session_status(term, &view)?;
-                    }
-                    Err(err) => render_interactive_backend_error(term, &err, None)?,
-                }
-            }
-            MenuAction::Select(1) => {
-                let view = backend.session_status();
-                render_session_status(term, &view)?;
-            }
-            MenuAction::Select(_) => match backend.auth_logout() {
-                Ok(rep) => {
-                    term.write_line("")?;
-                    term.write_line(&format!(
-                        "Local credentials cleared: {}",
-                        rep.local_credentials_cleared
-                    ))?;
-                    term.write_line(&format!(
-                        "Server-side revocation   : {}",
-                        if rep.server_revocation_supported {
-                            "supported"
-                        } else {
-                            "NOT_IMPLEMENTED (stateless JWTs expire at `exp`)"
-                        }
-                    ))?;
-                    term.write_line(&format!("Notice: {}", rep.notice))?;
-                }
-                Err(err) => render_interactive_backend_error(term, &err, None)?,
-            },
-        }
-    }
-}
-
 /// Interactive case management submenu (used inside Settings & when selecting an active case).
 pub fn run_case_management_interactive(
     term: &mut dyn TerminalSession,
@@ -667,13 +565,13 @@ pub fn run_case_management_interactive(
     let items = [
         MenuDisplayItem {
             number: 1,
-            label: "List Accessible Cases",
-            description: "Queries GET /api/v1/cases with authenticated investigator permissions",
+            label: "List Registered Cases",
+            description: "Queries GET /api/v1/cases from the local ANVIKSHA REST API",
         },
         MenuDisplayItem {
             number: 2,
             label: "Select Active Case",
-            description: "Verifies case access via API before assigning active context",
+            description: "Fetches case metadata via API before assigning active context",
         },
         MenuDisplayItem {
             number: 3,
@@ -683,7 +581,7 @@ pub fn run_case_management_interactive(
         MenuDisplayItem {
             number: 4,
             label: "Create New Case",
-            description: "Creates a case (requires LeadInvestigator or Admin role)",
+            description: "Creates a new local investigation case",
         },
     ];
 
@@ -737,38 +635,6 @@ pub fn run_case_management_interactive(
     }
 }
 
-/// Direct `anviksha auth ...` execution.
-pub fn run_auth_direct(
-    term: &mut dyn TerminalSession,
-    backend: &dyn CliBackend,
-    args: &AuthArgs,
-) -> CliResult<()> {
-    match args.action {
-        AuthCommand::Login { no_keyring } => {
-            let persist = !no_keyring;
-            let mut on_url = |url: &str, opened: bool| -> CliResult<()> {
-                if opened {
-                    term.write_line("Opened system browser for OIDC PKCE login.")?;
-                } else {
-                    term.write_line("Open this authorization URL in a browser:")?;
-                }
-                term.write_line(&format!("  {url}"))?;
-                Ok(())
-            };
-            let view = backend.auth_login(persist, &mut on_url)?;
-            render_session_status(term, &view)
-        }
-        AuthCommand::Status => {
-            let view = backend.session_status();
-            render_session_status(term, &view)
-        }
-        AuthCommand::Logout => {
-            let rep = backend.auth_logout()?;
-            term.write_line(&rep.notice)
-        }
-    }
-}
-
 /// Direct `anviksha cases ...` execution.
 pub fn run_cases_direct(
     term: &mut dyn TerminalSession,
@@ -795,27 +661,16 @@ pub fn run_cases_direct(
     }
 }
 
-fn ensure_authenticated_and_case_interactive(
+fn ensure_case_interactive(
     term: &mut dyn TerminalSession,
     backend: &dyn CliBackend,
 ) -> CliResult<Option<WorkflowExit>> {
-    let sess = backend.session_status();
-    if !sess.authenticated || sess.expired {
-        term.write_line("")?;
-        term.write_line(if sess.expired {
-            "[SESSION EXPIRED] Re-authenticate via Settings -> Authentication before running searches."
-        } else {
-            "[AUTHENTICATION REQUIRED] Sign in via Settings -> Authentication (OIDC PKCE) first."
-        })?;
-        return Ok(Some(WorkflowExit::BackToMain));
-    }
-
     if backend.selected_case().is_some() {
         return Ok(None);
     }
 
     term.write_line("")?;
-    term.write_line("No active case is currently selected. Select an authorized case first:")?;
+    term.write_line("No active case is currently selected. Select a case first:")?;
     match select_case_from_api_prompt(term, backend)? {
         Some(WorkflowExit::ExitApp) => Ok(Some(WorkflowExit::ExitApp)),
         Some(WorkflowExit::BackToMain) => Ok(Some(WorkflowExit::BackToMain)),
@@ -843,7 +698,7 @@ fn select_case_from_api_prompt(
     };
 
     if cases.is_empty() {
-        term.write_line("No accessible cases found for this investigator.")?;
+        term.write_line("No cases found in the local investigation workspace.")?;
         return Ok(Some(WorkflowExit::BackToMain));
     }
 
@@ -862,7 +717,7 @@ fn select_case_from_api_prompt(
         .collect();
 
     loop {
-        let act = match term.select_from_list("Select Authorized Case", &items, true) {
+        let act = match term.select_from_list("Select Active Case", &items, true) {
             Ok(a) => a,
             Err(CliError::InvalidSelection { reason }) => {
                 term.write_line(&format!("Error: {reason}"))?;
@@ -930,10 +785,6 @@ fn render_interactive_backend_error(
     match err {
         CliError::BackendUnavailable { reason } => {
             term.write_line("[SERVICE UNAVAILABLE]")?;
-            term.write_line(reason)?;
-        }
-        CliError::AuthenticationRequired { reason } => {
-            term.write_line("[401 UNAUTHENTICATED]")?;
             term.write_line(reason)?;
         }
         CliError::PermissionDenied { reason, request_id } => {
@@ -1037,52 +888,11 @@ fn render_finding(term: &mut dyn TerminalSession, f: &CliFindingView) -> CliResu
     term.write_line(&format!("    detail: {}", f.summary_or_status_detail))
 }
 
-fn render_session_status(
-    term: &mut dyn TerminalSession,
-    view: &crate::backend::SessionStatusView,
-) -> CliResult<()> {
-    term.write_line("")?;
-    term.write_line("[SESSION & AUTHENTICATION STATUS]")?;
-    term.write_line(&format!("  API Configured    : {}", view.api_configured))?;
-    term.write_line(&format!("  OIDC Configured   : {}", view.oidc_configured))?;
-    if let Some(ref iss) = view.oidc_issuer {
-        term.write_line(&format!("  OIDC Issuer       : {iss}"))?;
-    }
-    term.write_line(&format!(
-        "  Credential Store  : {} (available={})",
-        view.token_store_backend, view.token_store_available
-    ))?;
-    term.write_line(&format!("  Authenticated     : {}", view.authenticated))?;
-    if view.authenticated {
-        term.write_line(&format!("  Expired           : {}", view.expired))?;
-        term.write_line(&format!("  Refresh Supported : {}", view.has_refresh_token))?;
-    }
-    if let Some(ref id) = view.trusted_identity {
-        term.write_line(&format!(
-            "  Investigator      : {} ({}, role={}, active={})",
-            id.investigator_id, id.username, id.role, id.active
-        ))?;
-        term.write_line(&format!(
-            "  Authorized Cases  : {}",
-            if id.authorized_case_ids.is_empty() {
-                "none".to_owned()
-            } else {
-                id.authorized_case_ids.join(", ")
-            }
-        ))?;
-    }
-    term.write_line(&format!(
-        "  Active Case       : {}",
-        view.active_case_id.as_deref().unwrap_or("NONE")
-    ))?;
-    Ok(())
-}
-
 fn render_case_list(term: &mut dyn TerminalSession, cases: &[ApiCaseSummary]) -> CliResult<()> {
     term.write_line("")?;
-    term.write_line(&format!("[ACCESSIBLE CASES ({})]", cases.len()))?;
+    term.write_line(&format!("[REGISTERED CASES ({})]", cases.len()))?;
     if cases.is_empty() {
-        term.write_line("  No cases authorized for this investigator.")?;
+        term.write_line("  No cases found in the local investigation workspace.")?;
         return Ok(());
     }
     for c in cases {

@@ -651,6 +651,28 @@ mod tests {
             .await
             .expect("original audit event remains untouched");
         assert_eq!(preserved, event);
+
+        // Database-level triggers (0004) must block raw SQL UPDATE and DELETE mutations on audit_events.
+        if let crate::pool::PoolInner::Sqlite(ref sq) = pool.inner() {
+            let upd =
+                sqlx::query("UPDATE audit_events SET reason = 'tampered' WHERE event_id = ?1")
+                    .bind(event.event_id().as_str())
+                    .execute(sq)
+                    .await;
+            assert!(
+                upd.is_err(),
+                "UPDATE on audit_events must be rejected by trigger"
+            );
+
+            let del = sqlx::query("DELETE FROM audit_events WHERE event_id = ?1")
+                .bind(event.event_id().as_str())
+                .execute(sq)
+                .await;
+            assert!(
+                del.is_err(),
+                "DELETE on audit_events must be rejected by trigger"
+            );
+        }
     }
 
     #[tokio::test]

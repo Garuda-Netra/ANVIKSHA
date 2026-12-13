@@ -9,8 +9,6 @@ const TEST_CONFIG: FrontendRuntimeConfig = {
   apiBaseUrl: '',
   requestTimeoutMs: 10_000,
   maxResponseBytes: 5_000_000,
-  oidc: null,
-  oidcConfigError: null,
 };
 
 function jsonEnvelope(data: unknown, status = 200, reqId = 'req-test-1') {
@@ -50,11 +48,13 @@ function errorJsonEnvelope(
 }
 
 describe('ANVIKSHA Frontend Integration', () => {
-  it('renders official manuscript branding, fails closed when unauthenticated, and verifies token in memory without web storage', async () => {
+  it('renders official manuscript branding and loads dashboard directly without login, tokens, or web storage', async () => {
     localStorage.clear();
     sessionStorage.clear();
 
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      expect(headers.Authorization).toBeUndefined();
       const url = String(input);
       if (url.endsWith('/api/v1/health')) {
         return jsonEnvelope({
@@ -63,19 +63,6 @@ describe('ANVIKSHA Frontend Integration', () => {
           version: '0.1.0',
           database_status: 'healthy',
         });
-      }
-      if (url.endsWith('/api/v1/auth/session')) {
-        const authHeader = (init?.headers as Record<string, string>)?.Authorization;
-        if (authHeader === 'Bearer valid-lead-token') {
-          return jsonEnvelope({
-            investigator_id: 'inv-lead-1',
-            username: 'lead_arjun',
-            role: 'LEAD_INVESTIGATOR',
-            active: true,
-            authorized_case_ids: ['case-alpha'],
-          });
-        }
-        return errorJsonEnvelope('UNAUTHENTICATED', 'invalid jwt signature', 401);
       }
       if (url.endsWith('/api/v1/deep-investigations/capabilities')) {
         return jsonEnvelope([
@@ -107,7 +94,7 @@ describe('ANVIKSHA Frontend Integration', () => {
             id: 'case-alpha',
             case_code: 'ANV-2026-001',
             title: 'Public Attribution Case',
-            lead_investigator_id: 'inv-lead-1',
+            lead_investigator_id: 'inv-local-operator',
             status: 'OPEN',
             created_at: '2026-10-01T12:00:00Z',
           },
@@ -134,118 +121,20 @@ describe('ANVIKSHA Frontend Integration', () => {
       return errorJsonEnvelope('UNSUPPORTED_ENDPOINT', 'not found', 404);
     });
 
-    const user = userEvent.setup();
     render(<App runtimeConfig={TEST_CONFIG} fetchImpl={fetchMock} />);
 
     expect(screen.getByRole('heading', { name: /ANVIKSHA/ })).toBeInTheDocument();
-    expect(screen.getByText(/अन्वीक्षा/)).toBeInTheDocument();
+    expect(screen.getAllByText(/अन्वीक्षा/).length).toBeGreaterThan(0);
     expect(screen.getByText(/॥ सत्यस्य अन्वेषणम् ॥/)).toBeInTheDocument();
-    await waitFor(() => {
-      expect(screen.getByText(/API: healthy · DB: healthy/)).toBeInTheDocument();
-    });
-
-    // Reject bad bearer token first
-    const tokenInput = screen.getByLabelText(/Verified OIDC Bearer Access Token/i);
-    await user.type(tokenInput, 'bad-token');
-    await user.click(screen.getByRole('button', { name: /Verify & Open Session/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/UNAUTHENTICATED: invalid jwt signature/i)).toBeInTheDocument();
-    });
-
-    // Authenticate cleanly with valid token
-    await user.clear(tokenInput);
-    await user.type(tokenInput, 'valid-lead-token');
-    await user.click(screen.getByRole('button', { name: /Verify & Open Session/i }));
+    expect(screen.queryByRole('button', { name: /Sign Out/i })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Verified OIDC Bearer Access Token/i)).not.toBeInTheDocument();
 
     await waitFor(() => {
       expect(screen.getByText(/Investigation Workspace Dashboard/i)).toBeInTheDocument();
+      expect(screen.getByText(/Bound to 127.0.0.1 only/i)).toBeInTheDocument();
     });
-    expect(screen.getAllByText('lead_arjun').length).toBeGreaterThan(0);
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
-  });
-
-  it('enforces AUDITOR read-only RBAC across Cases, Search, Graph Review, and Reports', async () => {
-    const fetchMock = vi.fn<typeof fetch>(async (input) => {
-      const url = String(input);
-      if (url.endsWith('/api/v1/health')) {
-        return jsonEnvelope({
-          status: 'healthy',
-          service: 'anviksha-api',
-          version: '0.1.0',
-          database_status: 'healthy',
-        });
-      }
-      if (url.endsWith('/api/v1/auth/session')) {
-        return jsonEnvelope({
-          investigator_id: 'inv-auditor-1',
-          username: 'auditor_meera',
-          role: 'AUDITOR',
-          active: true,
-          authorized_case_ids: ['case-alpha'],
-        });
-      }
-      if (url.endsWith('/api/v1/cases')) {
-        return jsonEnvelope([
-          {
-            id: 'case-alpha',
-            case_code: 'ANV-2026-001',
-            title: 'Public Attribution Case',
-            lead_investigator_id: 'inv-lead-1',
-            status: 'OPEN',
-            created_at: '2026-10-01T12:00:00Z',
-          },
-        ]);
-      }
-      if (url.endsWith('/api/v1/deep-investigations/capabilities')) {
-        return jsonEnvelope([]);
-      }
-      if (url.includes('/investigations')) return jsonEnvelope([]);
-      if (url.includes('/findings')) return jsonEnvelope([]);
-      if (url.includes('/intel/entities')) return jsonEnvelope([]);
-      if (url.includes('/intel/relationships')) return jsonEnvelope([]);
-      if (url.includes('/timeline')) {
-        return jsonEnvelope({
-          case_id: 'case-alpha',
-          source_event_count: 0,
-          collection_event_count: 0,
-          investigator_action_count: 0,
-          unavailable_timestamp_count: 0,
-          confirmed_deletion_count: 0,
-          no_longer_visible_count: 0,
-          events: [],
-        });
-      }
-      return jsonEnvelope({});
-    });
-
-    const user = userEvent.setup();
-    render(<App runtimeConfig={TEST_CONFIG} fetchImpl={fetchMock} />);
-
-    await user.type(
-      screen.getByLabelText(/Verified OIDC Bearer Access Token/i),
-      'auditor-token',
-    );
-    await user.click(screen.getByRole('button', { name: /Verify & Open Session/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText(/Read-only role \(AUDITOR\)/i)).toBeInTheDocument();
-    });
-
-    const nav = screen.getByLabelText(/Primary Workspace Navigation/i);
-
-    // Navigate to Cases — create case form is restricted cleanly
-    await user.click(within(nav).getByRole('button', { name: /^Cases/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/CASE_CREATE/i)).toBeInTheDocument();
-      expect(screen.getByText(/Contact a Lead Investigator/i)).toBeInTheDocument();
-    });
-
-    // Navigate to Reports — REPORT_EXPORT is disabled cleanly
-    await user.click(within(nav).getByRole('button', { name: /^Reports/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/report generation \(`REPORT_EXPORT`\) is disabled/i)).toBeInTheDocument();
-    });
   });
 
   it('handles Normal Search epistemic statuses, Deep Search partial warnings, Graph review 409 conflict, Timeline distinctions, Evidence Vault, and Sandboxed HTML Reports', async () => {
@@ -260,15 +149,6 @@ describe('ANVIKSHA Frontend Integration', () => {
           service: 'anviksha-api',
           version: '0.1.0',
           database_status: 'healthy',
-        });
-      }
-      if (url.endsWith('/api/v1/auth/session')) {
-        return jsonEnvelope({
-          investigator_id: 'inv-analyst-1',
-          username: 'analyst_dev',
-          role: 'ANALYST',
-          active: true,
-          authorized_case_ids: ['case-alpha'],
         });
       }
       if (url.endsWith('/api/v1/cases')) {
@@ -628,12 +508,6 @@ describe('ANVIKSHA Frontend Integration', () => {
     const user = userEvent.setup();
     render(<App runtimeConfig={TEST_CONFIG} fetchImpl={fetchMock} />);
 
-    await user.type(
-      screen.getByLabelText(/Verified OIDC Bearer Access Token/i),
-      'analyst-token',
-    );
-    await user.click(screen.getByRole('button', { name: /Verify & Open Session/i }));
-
     await waitFor(() => {
       expect(screen.getByText(/Investigation Workspace Dashboard/i)).toBeInTheDocument();
     });
@@ -717,7 +591,7 @@ describe('ANVIKSHA Frontend Integration', () => {
     });
     await user.click(within(nav).getByRole('button', { name: /^Settings/i }));
     await waitFor(() => {
-      expect(screen.getByText(/In-memory heap only/i)).toBeInTheDocument();
+      expect(screen.getByText(/Disabled \(Loopback Only\)/i)).toBeInTheDocument();
     });
   });
 });

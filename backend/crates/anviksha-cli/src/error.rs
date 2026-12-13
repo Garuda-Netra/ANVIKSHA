@@ -19,15 +19,11 @@ pub enum CliError {
         field: &'static str,
         reason: &'static str,
     },
-    /// Configuration error from `anviksha-config` or CLI API/OIDC config (secret-redacted).
+    /// Configuration error from `anviksha-config` or CLI API config (secret-redacted).
     ConfigFailure(String),
-    /// Investigation backend / authenticated API client is unavailable or unconfigured.
+    /// Investigation backend API client is unavailable or unconfigured.
     BackendUnavailable { reason: String },
-    /// Protected workflow requires authenticated principal / valid non-expired session.
-    AuthorizationRequired { reason: &'static str },
-    /// API returned 401 or local OIDC/PKCE authentication failed/expired.
-    AuthenticationRequired { reason: String },
-    /// Authenticated principal lacks RBAC permission or case membership (403).
+    /// Case-level or operation permission denied by backend policy (403).
     PermissionDenied {
         reason: String,
         request_id: Option<String>,
@@ -46,8 +42,6 @@ pub enum CliError {
     RequestTimeout { reason: String },
     /// Requested Deep Search or Advanced Search scope is not supported by backend API.
     UnsupportedCapability { scope: &'static str, reason: String },
-    /// OS credential store is unavailable; plaintext token fallback is refused.
-    SecureStorageUnavailable { reason: String },
     /// API returned HTTP error, invalid envelope, blocked redirect, or oversized body.
     ApiRequestFailed {
         status_code: Option<u16>,
@@ -77,12 +71,6 @@ impl fmt::Display for CliError {
             Self::BackendUnavailable { reason } => {
                 write!(f, "investigation service unavailable: {reason}")
             }
-            Self::AuthorizationRequired { reason } => {
-                write!(f, "authorization required: {reason}")
-            }
-            Self::AuthenticationRequired { reason } => {
-                write!(f, "authentication required: {reason}")
-            }
             Self::PermissionDenied { reason, request_id } => match request_id {
                 Some(rid) => write!(f, "permission denied ({rid}): {reason}"),
                 None => write!(f, "permission denied: {reason}"),
@@ -101,9 +89,6 @@ impl fmt::Display for CliError {
             Self::RequestTimeout { reason } => write!(f, "request timed out: {reason}"),
             Self::UnsupportedCapability { scope, reason } => {
                 write!(f, "unsupported capability `{scope}`: {reason}")
-            }
-            Self::SecureStorageUnavailable { reason } => {
-                write!(f, "secure credential storage unavailable: {reason}")
             }
             Self::ApiRequestFailed {
                 status_code,

@@ -95,10 +95,25 @@ fn validate_host(raw: &str, env_var: Option<&'static str>) -> ConfigResult<Strin
             field: "server.host",
             env_var,
             reason:
-                "server host must be an IP address or hostname without scheme, path, or whitespace",
+                "server host must be a loopback IP or localhost without scheme, path, or whitespace",
         });
     }
-    if trimmed.parse::<IpAddr>().is_ok() {
+    let ip_candidate = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        if ip.is_loopback() {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(ConfigError::InvalidValue {
+            field: "server.host",
+            env_var,
+            reason:
+                "unauthenticated ANVIKSHA API server must bind strictly to a loopback address (127.0.0.1 or ::1)",
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
         return Ok(trimmed.to_owned());
     }
     if trimmed.contains(':') {
@@ -108,15 +123,10 @@ fn validate_host(raw: &str, env_var: Option<&'static str>) -> ConfigResult<Strin
             reason: "host must not include a port; set ANVIKSHA_SERVER_PORT separately",
         });
     }
-    let valid_hostname = trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'));
-    if !valid_hostname || trimmed.starts_with('.') || trimmed.ends_with('.') {
-        return Err(ConfigError::InvalidValue {
-            field: "server.host",
-            env_var,
-            reason: "hostname contains invalid characters or leading/trailing dots",
-        });
-    }
-    Ok(trimmed.to_owned())
+    Err(ConfigError::InvalidValue {
+        field: "server.host",
+        env_var,
+        reason:
+            "unauthenticated ANVIKSHA API server must bind strictly to 127.0.0.1, ::1, or localhost",
+    })
 }

@@ -10,7 +10,7 @@ import {
 import { OriginClassificationBadge } from '../../design-system/EpistemicBadges';
 import { ManuscriptButton, ManuscriptSelect } from '../../design-system/FormControls';
 import { ManuscriptSeal } from '../../design-system/ManuscriptSeal';
-import { useActiveCase, useAuthSession } from '../../hooks';
+import { useActiveCase, useApiClient } from '../../hooks';
 import type { UnifiedTimelineResponseDto } from '../../types/api';
 import type { NavSectionId } from '../../types/identity';
 import { RequireActiveCase } from '../shared/RequireActiveCase';
@@ -21,7 +21,7 @@ export function TimelinePage({
 }: {
   onNavigate: (page: NavSectionId) => void;
 }) {
-  const { api } = useAuthSession();
+  const { api } = useApiClient();
   const { activeCase } = useActiveCase();
 
   const [timeline, setTimeline] = useState<UnifiedTimelineResponseDto | null>(null);

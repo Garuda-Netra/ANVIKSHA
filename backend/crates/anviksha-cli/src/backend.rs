@@ -1,11 +1,12 @@
 //! Backend interface separating CLI workflows from local unconfigured vs. API-connected execution.
 //!
 //! Never invents investigation results, never fakes live connections or DB health,
-//! never silently downgrades unsupported Deep/Advanced scopes, and never bypasses RBAC.
+//! and never silently downgrades unsupported Deep/Advanced scopes.
 
 use std::borrow::Cow;
 use std::future::Future;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anviksha_config::{load_from_process_env, AppConfig};
 use anviksha_connectors::{
@@ -23,11 +24,6 @@ use crate::api_client::{
 };
 use crate::config::CliApiConfig;
 use crate::error::{CliError, CliResult};
-use crate::oidc_client::{LogoutReport, OidcPkceClient};
-use crate::token_store::{
-    current_unix_secs, derive_account_key, InvestigatorSession, StoredTokens, TokenStore,
-    TrustedInvestigatorIdentity,
-};
 use crate::validation::{ExtendedInputKind, NormalInputKind, ValidatedCliInput};
 
 /// Focus scopes available inside Option 2 (Deep Search).
@@ -317,25 +313,7 @@ pub struct SystemStatusReport {
     pub api_connection_status: String,
     pub evidence_storage_status: String,
     pub database_status: String,
-    pub auth_status: String,
-    pub oidc_status: String,
     pub active_case_id: Option<String>,
-}
-
-/// Non-secret session diagnostics exposed in Settings & `anviksha auth status`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionStatusView {
-    pub api_configured: bool,
-    pub authenticated: bool,
-    pub expired: bool,
-    pub expires_at_unix: Option<u64>,
-    pub has_refresh_token: bool,
-    pub trusted_identity: Option<TrustedInvestigatorIdentity>,
-    pub active_case_id: Option<String>,
-    pub token_store_backend: String,
-    pub token_store_available: bool,
-    pub oidc_configured: bool,
-    pub oidc_issuer: Option<String>,
 }
 
 /// Port separating interactive/scripted CLI workflows from unconfigured vs. REST-API execution.
@@ -346,35 +324,15 @@ pub trait CliBackend {
 
     fn inspect_status(&self) -> SystemStatusReport;
 
-    fn session_status(&self) -> SessionStatusView;
-
-    fn auth_login(
-        &self,
-        _persist_to_store: bool,
-        _on_auth_url: &mut dyn FnMut(&str, bool) -> CliResult<()>,
-    ) -> CliResult<SessionStatusView> {
-        Err(CliError::BackendUnavailable {
-            reason: "ANVIKSHA_API_URL / OIDC client settings are not configured; cannot start OIDC login".to_owned(),
-        })
-    }
-
-    fn auth_logout(&self) -> CliResult<LogoutReport> {
-        Err(CliError::BackendUnavailable {
-            reason: "No active API/OIDC session client is configured.".to_owned(),
-        })
-    }
-
     fn list_cases(&self) -> CliResult<Vec<ApiCaseSummary>> {
         Err(CliError::BackendUnavailable {
-            reason: "Case listing requires an authenticated connection to ANVIKSHA REST API."
-                .to_owned(),
+            reason: "Case listing requires a connection to ANVIKSHA REST API.".to_owned(),
         })
     }
 
     fn select_case(&self, _case_id: &CaseId) -> CliResult<ApiCaseSummary> {
         Err(CliError::BackendUnavailable {
-            reason: "Case selection requires an authenticated connection to ANVIKSHA REST API."
-                .to_owned(),
+            reason: "Case selection requires a connection to ANVIKSHA REST API.".to_owned(),
         })
     }
 
@@ -384,8 +342,7 @@ pub trait CliBackend {
 
     fn create_case(&self, _id: &str, _code: &str, _title: &str) -> CliResult<ApiCaseSummary> {
         Err(CliError::BackendUnavailable {
-            reason: "Case creation requires an authenticated connection to ANVIKSHA REST API."
-                .to_owned(),
+            reason: "Case creation requires a connection to ANVIKSHA REST API.".to_owned(),
         })
     }
 
@@ -412,7 +369,8 @@ pub trait CliBackend {
 
     fn correlate_case(&self) -> CliResult<ApiCorrelationSummary> {
         Err(CliError::BackendUnavailable {
-            reason: "Cross-platform correlation requires an authenticated connection to ANVIKSHA REST API.".to_owned(),
+            reason: "Cross-platform correlation requires a connection to ANVIKSHA REST API."
+                .to_owned(),
         })
     }
 
@@ -421,13 +379,15 @@ pub trait CliBackend {
         _entity_type: Option<&str>,
     ) -> CliResult<Vec<ApiIntelEntitySummary>> {
         Err(CliError::BackendUnavailable {
-            reason: "Intelligence entity queries require an authenticated connection to ANVIKSHA REST API.".to_owned(),
+            reason: "Intelligence entity queries require a connection to ANVIKSHA REST API."
+                .to_owned(),
         })
     }
 
     fn get_intel_entity(&self, _entity_id: &str) -> CliResult<ApiIntelEntityDetail> {
         Err(CliError::BackendUnavailable {
-            reason: "Intelligence entity details require an authenticated connection to ANVIKSHA REST API.".to_owned(),
+            reason: "Intelligence entity details require a connection to ANVIKSHA REST API."
+                .to_owned(),
         })
     }
 
@@ -437,7 +397,8 @@ pub trait CliBackend {
         _conflicts_only: bool,
     ) -> CliResult<Vec<ApiIntelRelationshipSummary>> {
         Err(CliError::BackendUnavailable {
-            reason: "Intelligence relationship queries require an authenticated connection to ANVIKSHA REST API.".to_owned(),
+            reason: "Intelligence relationship queries require a connection to ANVIKSHA REST API."
+                .to_owned(),
         })
     }
 
@@ -446,9 +407,7 @@ pub trait CliBackend {
         _relationship_id: &str,
     ) -> CliResult<ApiIntelRelationshipDetail> {
         Err(CliError::BackendUnavailable {
-            reason:
-                "Relationship details require an authenticated connection to ANVIKSHA REST API."
-                    .to_owned(),
+            reason: "Relationship details require a connection to ANVIKSHA REST API.".to_owned(),
         })
     }
 
@@ -460,28 +419,26 @@ pub trait CliBackend {
         _reason: &str,
     ) -> CliResult<ApiIntelRelationshipSummary> {
         Err(CliError::BackendUnavailable {
-            reason:
-                "Relationship review requires an authenticated connection to ANVIKSHA REST API."
-                    .to_owned(),
+            reason: "Relationship review requires a connection to ANVIKSHA REST API.".to_owned(),
         })
     }
 
     fn query_intel(&self, _kind: &str, _param: Option<&str>) -> CliResult<ApiIntelQueryResponse> {
         Err(CliError::BackendUnavailable {
-            reason: "Cross-platform intelligence queries require an authenticated connection to ANVIKSHA REST API.".to_owned(),
+            reason:
+                "Cross-platform intelligence queries require a connection to ANVIKSHA REST API."
+                    .to_owned(),
         })
     }
 
     fn get_case_timeline(&self) -> CliResult<ApiUnifiedTimeline> {
         Err(CliError::BackendUnavailable {
-            reason:
-                "Unified case timeline requires an authenticated connection to ANVIKSHA REST API."
-                    .to_owned(),
+            reason: "Unified case timeline requires a connection to ANVIKSHA REST API.".to_owned(),
         })
     }
 }
 
-/// Honest default backend used when no authenticated API client configuration is attached.
+/// Honest default backend used when no API client configuration is attached.
 #[derive(Debug, Clone)]
 pub struct UnconfiguredCliBackend {
     override_config: Option<Result<AppConfig, String>>,
@@ -542,7 +499,7 @@ impl CliBackend for UnconfiguredCliBackend {
                     ConnectorConfigStatus {
                         name: Cow::Borrowed("evidence-import"),
                         credential_state: Cow::Borrowed("NO API KEY REQUIRED"),
-                        availability_note: Cow::Borrowed("Requires authenticated case context"),
+                        availability_note: Cow::Borrowed("Requires active case context"),
                     },
                     ConnectorConfigStatus {
                         name: Cow::Borrowed("bluesky-public"),
@@ -622,13 +579,6 @@ impl CliBackend for UnconfiguredCliBackend {
                             .to_owned(),
                     database_status: "NOT CONNECTED (standalone CLI without ANVIKSHA_API_URL)"
                         .to_owned(),
-                    auth_status: "UNAUTHENTICATED (no API session attached)".to_owned(),
-                    oidc_status: if cfg.oidc.is_some() {
-                        "SERVER OIDC CONFIGURED (client CLI ANVIKSHA_OIDC_CLIENT_ID unset)"
-                            .to_owned()
-                    } else {
-                        "NOT CONFIGURED".to_owned()
-                    },
                     active_case_id: None,
                 }
             }
@@ -642,26 +592,8 @@ impl CliBackend for UnconfiguredCliBackend {
                 api_connection_status: "UNAVAILABLE (configuration invalid)".to_owned(),
                 evidence_storage_status: "UNAVAILABLE (configuration invalid)".to_owned(),
                 database_status: "UNAVAILABLE (configuration invalid)".to_owned(),
-                auth_status: "UNAUTHENTICATED".to_owned(),
-                oidc_status: "UNAVAILABLE".to_owned(),
                 active_case_id: None,
             },
-        }
-    }
-
-    fn session_status(&self) -> SessionStatusView {
-        SessionStatusView {
-            api_configured: false,
-            authenticated: false,
-            expired: false,
-            expires_at_unix: None,
-            has_refresh_token: false,
-            trusted_identity: None,
-            active_case_id: None,
-            token_store_backend: "none".to_owned(),
-            token_store_available: false,
-            oidc_configured: false,
-            oidc_issuer: None,
         }
     }
 
@@ -671,13 +603,13 @@ impl CliBackend for UnconfiguredCliBackend {
         _input: &SearchInput,
     ) -> CliResult<SearchExecutionOutcome> {
         Err(CliError::BackendUnavailable {
-            reason: "Search service is not configured or connected in this CLI session. Set ANVIKSHA_API_URL and sign in via OIDC before executing Normal Search.".to_owned(),
+            reason: "Search service is not configured or connected in this CLI session. Set ANVIKSHA_API_URL before executing Normal Search.".to_owned(),
         })
     }
 
     fn execute_deep_search(&self, _req: &DeepSearchRequest) -> CliResult<SearchExecutionOutcome> {
         Err(CliError::BackendUnavailable {
-            reason: "Deep Search investigation service is not connected in this CLI session. Authorized API/engine connectivity and active case authorization are required.".to_owned(),
+            reason: "Deep Search investigation service is not connected in this CLI session. API/engine connectivity and an active case are required.".to_owned(),
         })
     }
 
@@ -686,28 +618,24 @@ impl CliBackend for UnconfiguredCliBackend {
         _req: &AdvancedSearchRequest,
     ) -> CliResult<SearchExecutionOutcome> {
         Err(CliError::BackendUnavailable {
-            reason: "Advanced Deep Search service is not connected in this CLI session. Authorized API/engine connectivity and provider integrations are required.".to_owned(),
+            reason: "Advanced Deep Search service is not connected in this CLI session. API/engine connectivity and provider integrations are required.".to_owned(),
         })
     }
 }
 
-/// Authenticated REST-API-backed implementation of [`CliBackend`].
+/// REST-API-backed implementation of [`CliBackend`].
 pub struct ApiCliBackend {
     config: CliApiConfig,
     api: AnvikshaApiClient,
-    oidc: OidcPkceClient,
-    token_store: Arc<dyn TokenStore>,
-    tokens: RwLock<Option<StoredTokens>>,
-    session: RwLock<Option<InvestigatorSession>>,
+    active_case_id: RwLock<Option<CaseId>>,
     capabilities: BackendCapabilities,
     inv_seq: Mutex<u64>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl ApiCliBackend {
-    pub fn new(config: CliApiConfig, token_store: Arc<dyn TokenStore>) -> CliResult<Self> {
+    pub fn new(config: CliApiConfig) -> CliResult<Self> {
         let api = AnvikshaApiClient::from_config(&config)?;
-        let oidc = OidcPkceClient::new(config.clone(), Arc::clone(&token_store))?;
         let runtime = if tokio::runtime::Handle::try_current().is_ok() {
             None
         } else {
@@ -724,10 +652,7 @@ impl ApiCliBackend {
         Ok(Self {
             config,
             api,
-            oidc,
-            token_store,
-            tokens: RwLock::new(None),
-            session: RwLock::new(None),
+            active_case_id: RwLock::new(None),
             capabilities: BackendCapabilities::v1_default(),
             inv_seq: Mutex::new(1),
             runtime,
@@ -744,186 +669,6 @@ impl ApiCliBackend {
         &self.api
     }
 
-    /// Attempts to load an existing credential entry from the configured `TokenStore` into RAM.
-    pub fn load_stored_session(&self) -> CliResult<bool> {
-        if !self.token_store.is_available() {
-            return Ok(false);
-        }
-        let account_key = self.derive_session_account_key();
-        let loaded = match self.token_store.load(&account_key) {
-            Ok(opt) => opt,
-            Err(CliError::SecureStorageUnavailable { .. }) => return Ok(false),
-            Err(err) => return Err(err),
-        };
-        match loaded {
-            Some(tok) => {
-                self.activate_tokens_sync(account_key, tok, false)?;
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    }
-
-    /// Installs an already-verified token bundle into the session and verifies identity via API.
-    pub fn attach_tokens(
-        &self,
-        tokens: StoredTokens,
-        persist_to_store: bool,
-    ) -> CliResult<SessionStatusView> {
-        let account_key = self.derive_session_account_key();
-        if persist_to_store {
-            self.token_store.save(&account_key, &tokens)?;
-        }
-        self.activate_tokens_sync(account_key, tokens, true)?;
-        Ok(self.session_status())
-    }
-
-    /// Installs tokens directly into memory/store without calling `/api/v1/auth/session`
-    /// (for testing expired tokens and offline `401` rejections).
-    pub fn attach_tokens_without_probe(
-        &self,
-        tokens: StoredTokens,
-        persist_to_store: bool,
-    ) -> CliResult<()> {
-        let account_key = self.derive_session_account_key();
-        if persist_to_store {
-            self.token_store.save(&account_key, &tokens)?;
-        }
-        let session = InvestigatorSession::from_tokens(&account_key, &tokens, None);
-        if let Ok(mut g) = self.tokens.write() {
-            *g = Some(tokens);
-        }
-        if let Ok(mut g) = self.session.write() {
-            *g = Some(session);
-        }
-        Ok(())
-    }
-
-    fn derive_session_account_key(&self) -> String {
-        let api_url = self.config.api_base_url().unwrap_or("api");
-        let issuer = self.config.oidc_issuer_url().unwrap_or("direct");
-        let client_id = self.config.oidc_client_id().unwrap_or("cli");
-        derive_account_key(api_url, issuer, client_id)
-    }
-
-    fn activate_tokens_sync(
-        &self,
-        account_key: String,
-        tokens: StoredTokens,
-        verify_with_api: bool,
-    ) -> CliResult<()> {
-        let trusted_identity = if verify_with_api && !tokens.is_expired_at(current_unix_secs()?) {
-            let bearer = tokens.expose_access_token().to_owned();
-            let reply = self.run_async(self.api.session_identity(&bearer))?;
-            reply.map(|r| r.data)
-        } else {
-            None
-        };
-
-        let existing_case = self
-            .session
-            .read()
-            .ok()
-            .and_then(|s| s.as_ref().and_then(|v| v.active_case_id.clone()));
-
-        let mut next_session =
-            InvestigatorSession::from_tokens(account_key, &tokens, trusted_identity);
-        next_session.active_case_id = existing_case;
-
-        *self
-            .tokens
-            .write()
-            .map_err(|_| CliError::BackendUnavailable {
-                reason: "CLI session token lock poisoned".to_owned(),
-            })? = Some(tokens);
-        *self
-            .session
-            .write()
-            .map_err(|_| CliError::BackendUnavailable {
-                reason: "CLI session metadata lock poisoned".to_owned(),
-            })? = Some(next_session);
-        Ok(())
-    }
-
-    fn current_valid_bearer(&self) -> CliResult<String> {
-        let now = current_unix_secs()?;
-        let stored_opt = self
-            .tokens
-            .read()
-            .map_err(|_| CliError::BackendUnavailable {
-                reason: "CLI token state unavailable".to_owned(),
-            })?
-            .clone();
-
-        let current = match stored_opt {
-            Some(t) => t,
-            None => {
-                // Lazy check from OS keyring if available.
-                let key = self.derive_session_account_key();
-                if self.token_store.is_available() {
-                    if let Ok(Some(loaded)) = self.token_store.load(&key) {
-                        self.activate_tokens_sync(key, loaded.clone(), false)?;
-                        loaded
-                    } else {
-                        return Err(CliError::AuthenticationRequired {
-                            reason: "no active session; sign in using OIDC login first".to_owned(),
-                        });
-                    }
-                } else {
-                    return Err(CliError::AuthenticationRequired {
-                        reason: "no active session; sign in using OIDC login first".to_owned(),
-                    });
-                }
-            }
-        };
-
-        if !current.is_expired_at(now) {
-            return Ok(current.expose_access_token().to_owned());
-        }
-
-        // Token expired: only refresh if provider issued a refresh_token AND OIDC config is set.
-        if current.expose_refresh_token().is_some() && self.config.is_oidc_configured() {
-            let persist = self.token_store.is_available();
-            let refreshed = self.run_async(async {
-                let meta = self.oidc.discover_metadata().await?;
-                self.oidc.refresh_tokens(&meta, &current, persist).await
-            });
-            match refreshed {
-                Ok(next) => {
-                    let bearer = next.expose_access_token().to_owned();
-                    let key = self.derive_session_account_key();
-                    self.activate_tokens_sync(key, next, true)?;
-                    return Ok(bearer);
-                }
-                Err(_) => {
-                    self.clear_in_memory_session();
-                    if self.token_store.is_available() {
-                        let key = self.derive_session_account_key();
-                        let _ = self.token_store.clear(&key);
-                    }
-                    return Err(CliError::AuthenticationRequired {
-                        reason:
-                            "session expired and refresh failed; re-authenticate via OIDC login"
-                                .to_owned(),
-                    });
-                }
-            }
-        }
-
-        Err(CliError::AuthenticationRequired {
-            reason: "access token has expired and no refresh token is available; re-authenticate via OIDC login".to_owned(),
-        })
-    }
-
-    fn clear_in_memory_session(&self) {
-        if let Ok(mut g) = self.tokens.write() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.session.write() {
-            *g = None;
-        }
-    }
-
     fn next_investigation_id(&self, prefix: &str) -> CliResult<String> {
         let mut guard = self
             .inv_seq
@@ -933,15 +678,17 @@ impl ApiCliBackend {
             })?;
         let seq = *guard;
         *guard = guard.saturating_add(1);
-        let now = current_unix_secs().unwrap_or(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         Ok(format!("cli-{prefix}-{now}-{seq}"))
     }
 
     fn require_selected_case(&self) -> CliResult<CaseId> {
         self.selected_case().ok_or(CliError::InvalidInput {
             field: "case",
-            reason:
-                "an authorized case must be explicitly selected before starting an investigation",
+            reason: "an active case must be explicitly selected before starting an investigation",
         })
     }
 
@@ -978,7 +725,6 @@ impl CliBackend for ApiCliBackend {
     }
 
     fn inspect_status(&self) -> SystemStatusReport {
-        let sess = self.session_status();
         let health_res = self.run_async(self.api.health());
 
         let (api_status, db_status) = match health_res {
@@ -999,71 +745,40 @@ impl CliBackend for ApiCliBackend {
             ),
         };
 
-        let auth_status = if !sess.authenticated {
-            "UNAUTHENTICATED (sign in via OIDC PKCE)".to_owned()
-        } else if sess.expired {
-            "EXPIRED (re-authentication or refresh required)".to_owned()
-        } else if let Some(ref ident) = sess.trusted_identity {
-            format!(
-                "AUTHENTICATED (id={}, user={}, role={}, active={})",
-                ident.investigator_id, ident.username, ident.role, ident.active
-            )
-        } else {
-            "AUTHENTICATED (bearer active; API /auth/session identity not exposed)".to_owned()
-        };
-
-        let oidc_status = if let Some(issuer) = sess.oidc_issuer {
-            format!(
-                "CONFIGURED (issuer={issuer}, client_id={}, token_store={} [available={}])",
-                self.config.oidc_client_id().unwrap_or("UNSET"),
-                sess.token_store_backend,
-                sess.token_store_available
-            )
-        } else {
-            format!(
-                "NOT CONFIGURED (token_store={} [available={}])",
-                sess.token_store_backend, sess.token_store_available
-            )
-        };
-
-        let connector_statuses = if let Ok(bearer) = self.current_valid_bearer() {
-            match self.run_async(self.api.list_deep_capabilities(&bearer)) {
-                Ok(reply) => reply
-                    .data
-                    .into_iter()
-                    .map(|cap| {
-                        let (cred_state, avail_note) = match cap.diagnostics {
-                            Some(diag) => (
-                                format!(
-                                    "status={} | ok={} fail={} 429={} timeout={} partial={}",
-                                    diag.status,
-                                    diag.request_success_total,
-                                    diag.request_failure_total,
-                                    diag.rate_limit_total,
-                                    diag.timeout_total,
-                                    diag.partial_collection_total
-                                ),
-                                format!(
-                                    "{}; {}",
-                                    diag.api_reachability, diag.capability_availability_note
-                                ),
+        let connector_statuses = match self.run_async(self.api.list_deep_capabilities()) {
+            Ok(reply) => reply
+                .data
+                .into_iter()
+                .map(|cap| {
+                    let (cred_state, avail_note) = match cap.diagnostics {
+                        Some(diag) => (
+                            format!(
+                                "status={} | ok={} fail={} 429={} timeout={} partial={}",
+                                diag.status,
+                                diag.request_success_total,
+                                diag.request_failure_total,
+                                diag.rate_limit_total,
+                                diag.timeout_total,
+                                diag.partial_collection_total
                             ),
-                            None => (
-                                format!("status={}", cap.status),
-                                format!("{} ({})", cap.connector_name, cap.provider_id),
+                            format!(
+                                "{}; {}",
+                                diag.api_reachability, diag.capability_availability_note
                             ),
-                        };
-                        ConnectorConfigStatus {
-                            name: Cow::Owned(cap.connector_id),
-                            credential_state: Cow::Owned(cred_state),
-                            availability_note: Cow::Owned(avail_note),
-                        }
-                    })
-                    .collect(),
-                Err(_) => Vec::new(),
-            }
-        } else {
-            Vec::new()
+                        ),
+                        None => (
+                            format!("status={}", cap.status),
+                            format!("{} ({})", cap.connector_name, cap.provider_id),
+                        ),
+                    };
+                    ConnectorConfigStatus {
+                        name: Cow::Owned(cap.connector_id),
+                        credential_state: Cow::Owned(cred_state),
+                        availability_note: Cow::Owned(avail_note),
+                    }
+                })
+                .collect(),
+            Err(_) => Vec::new(),
         };
 
         SystemStatusReport {
@@ -1077,102 +792,34 @@ impl CliBackend for ApiCliBackend {
             evidence_storage_status:
                 "NOT_EXPOSED (API /api/v1/health does not expose remote vault metrics)".to_owned(),
             database_status: db_status,
-            auth_status,
-            oidc_status,
-            active_case_id: sess.active_case_id,
+            active_case_id: self.selected_case().map(|c| c.as_str().to_owned()),
         }
-    }
-
-    fn session_status(&self) -> SessionStatusView {
-        let now = current_unix_secs().unwrap_or(u64::MAX);
-        let sess_opt = self.session.read().ok().and_then(|g| g.clone());
-        match sess_opt {
-            Some(s) => SessionStatusView {
-                api_configured: true,
-                authenticated: true,
-                expired: s.is_expired_at(now),
-                expires_at_unix: Some(s.expires_at_unix),
-                has_refresh_token: s.has_refresh_token,
-                trusted_identity: s.trusted_identity,
-                active_case_id: s.active_case_id.map(|c| c.as_str().to_owned()),
-                token_store_backend: self.token_store.backend_name().to_owned(),
-                token_store_available: self.token_store.is_available(),
-                oidc_configured: self.config.is_oidc_configured(),
-                oidc_issuer: self.config.oidc_issuer_url().map(ToOwned::to_owned),
-            },
-            None => SessionStatusView {
-                api_configured: true,
-                authenticated: false,
-                expired: false,
-                expires_at_unix: None,
-                has_refresh_token: false,
-                trusted_identity: None,
-                active_case_id: None,
-                token_store_backend: self.token_store.backend_name().to_owned(),
-                token_store_available: self.token_store.is_available(),
-                oidc_configured: self.config.is_oidc_configured(),
-                oidc_issuer: self.config.oidc_issuer_url().map(ToOwned::to_owned),
-            },
-        }
-    }
-
-    fn auth_login(
-        &self,
-        persist_to_store: bool,
-        on_auth_url: &mut dyn FnMut(&str, bool) -> CliResult<()>,
-    ) -> CliResult<SessionStatusView> {
-        let (metadata, pkce, callback, auth_url, browser_opened) =
-            self.run_async(self.oidc.prepare_browser_login(persist_to_store))?;
-        on_auth_url(&auth_url, browser_opened)?;
-        let tokens = self.run_async(self.oidc.complete_browser_login(
-            metadata,
-            pkce,
-            callback,
-            persist_to_store,
-        ))?;
-        let key = self.derive_session_account_key();
-        self.activate_tokens_sync(key, tokens, true)?;
-        Ok(self.session_status())
-    }
-
-    fn auth_logout(&self) -> CliResult<LogoutReport> {
-        let report = self.run_async(self.oidc.logout(false))?;
-        self.clear_in_memory_session();
-        Ok(report)
     }
 
     fn list_cases(&self) -> CliResult<Vec<ApiCaseSummary>> {
-        let bearer = self.current_valid_bearer()?;
-        let reply = self.run_async(self.api.list_cases(&bearer))?;
+        let reply = self.run_async(self.api.list_cases())?;
         Ok(reply.data)
     }
 
     fn select_case(&self, case_id: &CaseId) -> CliResult<ApiCaseSummary> {
-        let bearer = self.current_valid_bearer()?;
-        let reply = self.run_async(self.api.get_case(&bearer, case_id))?;
+        let reply = self.run_async(self.api.get_case(case_id))?;
         let verified_id = CaseId::new(&reply.data.id).map_err(|_| CliError::ApiRequestFailed {
             status_code: None,
             error_code: "INVALID_SERVER_CASE_ID".to_owned(),
             message: "API returned syntactically invalid case identifier".to_owned(),
             request_id: Some(reply.request_id.clone()),
         })?;
-        if let Ok(mut guard) = self.session.write() {
-            if let Some(ref mut sess) = *guard {
-                sess.active_case_id = Some(verified_id);
-            }
+        if let Ok(mut guard) = self.active_case_id.write() {
+            *guard = Some(verified_id);
         }
         Ok(reply.data)
     }
 
     fn selected_case(&self) -> Option<CaseId> {
-        self.session
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().and_then(|s| s.active_case_id.clone()))
+        self.active_case_id.read().ok().and_then(|g| g.clone())
     }
 
     fn create_case(&self, id: &str, code: &str, title: &str) -> CliResult<ApiCaseSummary> {
-        let bearer = self.current_valid_bearer()?;
         let _ = CaseId::new(id).map_err(|_| CliError::InvalidInput {
             field: "case_id",
             reason: "case ID must match domain identifier rules",
@@ -1182,7 +829,7 @@ impl CliBackend for ApiCliBackend {
             case_code: code.trim(),
             title: title.trim(),
         };
-        let reply = self.run_async(self.api.create_case(&bearer, &payload))?;
+        let reply = self.run_async(self.api.create_case(&payload))?;
         Ok(reply.data)
     }
 
@@ -1199,7 +846,6 @@ impl CliBackend for ApiCliBackend {
         kind: NormalInputKind,
         input: &SearchInput,
     ) -> CliResult<SearchExecutionOutcome> {
-        let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
         let inv_id = self.next_investigation_id("norm")?;
         let input_kind_str = match kind {
@@ -1217,7 +863,7 @@ impl CliBackend for ApiCliBackend {
             input_value: &raw_val,
             allowed_connectors: None,
         };
-        let reply = self.run_async(self.api.start_investigation(&bearer, &case_id, &payload))?;
+        let reply = self.run_async(self.api.start_investigation(&case_id, &payload))?;
         Ok(execution_to_outcome(
             InvestigationMode::NormalSearch,
             reply.request_id,
@@ -1264,7 +910,6 @@ impl CliBackend for ApiCliBackend {
             }
         };
 
-        let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
         let inv_id = self.next_investigation_id("deep")?;
         let (input_kind, raw_val) = search_input_wire(&req.target.domain_input)?;
@@ -1276,10 +921,7 @@ impl CliBackend for ApiCliBackend {
             allow_media_download: false,
             allowed_connectors: None,
         };
-        let reply = self.run_async(
-            self.api
-                .start_deep_investigation(&bearer, &case_id, &payload),
-        )?;
+        let reply = self.run_async(self.api.start_deep_investigation(&case_id, &payload))?;
         Ok(execution_to_outcome(
             InvestigationMode::DeepSearch,
             reply.request_id,
@@ -1309,7 +951,6 @@ impl CliBackend for ApiCliBackend {
             });
         }
 
-        let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
         let inv_id = self.next_investigation_id("adv")?;
         let (input_kind, raw_val) = search_input_wire(&req.target.domain_input)?;
@@ -1320,7 +961,7 @@ impl CliBackend for ApiCliBackend {
             input_value: &raw_val,
             allowed_connectors: None,
         };
-        let reply = self.run_async(self.api.start_investigation(&bearer, &case_id, &payload))?;
+        let reply = self.run_async(self.api.start_investigation(&case_id, &payload))?;
         Ok(execution_to_outcome(
             InvestigationMode::AdvancedDeepSearch,
             reply.request_id,
@@ -1329,9 +970,8 @@ impl CliBackend for ApiCliBackend {
     }
 
     fn correlate_case(&self) -> CliResult<ApiCorrelationSummary> {
-        let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
-        let reply = self.run_async(self.api.correlate_case(&bearer, &case_id))?;
+        let reply = self.run_async(self.api.correlate_case(&case_id))?;
         Ok(reply.data)
     }
 
@@ -1339,16 +979,14 @@ impl CliBackend for ApiCliBackend {
         &self,
         entity_type: Option<&str>,
     ) -> CliResult<Vec<ApiIntelEntitySummary>> {
-        let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
-        let reply = self.run_async(self.api.list_intel_entities(&bearer, &case_id, entity_type))?;
+        let reply = self.run_async(self.api.list_intel_entities(&case_id, entity_type))?;
         Ok(reply.data)
     }
 
     fn get_intel_entity(&self, entity_id: &str) -> CliResult<ApiIntelEntityDetail> {
-        let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
-        let reply = self.run_async(self.api.get_intel_entity(&bearer, &case_id, entity_id))?;
+        let reply = self.run_async(self.api.get_intel_entity(&case_id, entity_id))?;
         Ok(reply.data)
     }
 
@@ -1357,10 +995,8 @@ impl CliBackend for ApiCliBackend {
         review_state: Option<&str>,
         conflicts_only: bool,
     ) -> CliResult<Vec<ApiIntelRelationshipSummary>> {
-        let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
         let reply = self.run_async(self.api.list_intel_relationships(
-            &bearer,
             &case_id,
             review_state,
             conflicts_only,
@@ -1372,13 +1008,8 @@ impl CliBackend for ApiCliBackend {
         &self,
         relationship_id: &str,
     ) -> CliResult<ApiIntelRelationshipDetail> {
-        let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
-        let reply = self.run_async(self.api.get_intel_relationship(
-            &bearer,
-            &case_id,
-            relationship_id,
-        ))?;
+        let reply = self.run_async(self.api.get_intel_relationship(&case_id, relationship_id))?;
         Ok(reply.data)
     }
 
@@ -1389,7 +1020,6 @@ impl CliBackend for ApiCliBackend {
         expected_version: u64,
         reason: &str,
     ) -> CliResult<ApiIntelRelationshipSummary> {
-        let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
         let payload = ReviewRelationshipPayload {
             review_state: new_state,
@@ -1397,7 +1027,6 @@ impl CliBackend for ApiCliBackend {
             reason,
         };
         let reply = self.run_async(self.api.review_intel_relationship(
-            &bearer,
             &case_id,
             relationship_id,
             &payload,
@@ -1406,16 +1035,14 @@ impl CliBackend for ApiCliBackend {
     }
 
     fn query_intel(&self, kind: &str, param: Option<&str>) -> CliResult<ApiIntelQueryResponse> {
-        let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
-        let reply = self.run_async(self.api.query_intel(&bearer, &case_id, kind, param))?;
+        let reply = self.run_async(self.api.query_intel(&case_id, kind, param))?;
         Ok(reply.data)
     }
 
     fn get_case_timeline(&self) -> CliResult<ApiUnifiedTimeline> {
-        let bearer = self.current_valid_bearer()?;
         let case_id = self.require_selected_case()?;
-        let reply = self.run_async(self.api.get_case_timeline(&bearer, &case_id))?;
+        let reply = self.run_async(self.api.get_case_timeline(&case_id))?;
         Ok(reply.data)
     }
 }

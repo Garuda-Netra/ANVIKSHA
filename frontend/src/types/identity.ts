@@ -1,4 +1,4 @@
-import type { ApiEnvironmentMode, OidcClientConfig } from './oidc';
+export type ApiEnvironmentMode = 'development' | 'production' | 'test';
 
 export type NavSectionId =
   | 'dashboard'
@@ -113,6 +113,4 @@ export interface FrontendRuntimeConfig {
   apiBaseUrl: string;
   requestTimeoutMs: number;
   maxResponseBytes: number;
-  oidc: OidcClientConfig | null;
-  oidcConfigError: string | null;
 }

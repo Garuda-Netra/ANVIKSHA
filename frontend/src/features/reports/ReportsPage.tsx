@@ -15,7 +15,7 @@ import {
   ManuscriptTextarea,
 } from '../../design-system/FormControls';
 import { ManuscriptSeal } from '../../design-system/ManuscriptSeal';
-import { useActiveCase, useAuthSession } from '../../hooks';
+import { useActiveCase, useApiClient } from '../../hooks';
 import type {
   GeneratedReportResponseDto,
   InvestigationResponseDto,
@@ -23,7 +23,6 @@ import type {
   ReportFormat,
 } from '../../types/api';
 import type { NavSectionId } from '../../types/identity';
-import { roleHasPermission } from '../../types/rbac';
 import { RequireActiveCase } from '../shared/RequireActiveCase';
 import {
   generateSafeId,
@@ -35,9 +34,8 @@ export function ReportsPage({
 }: {
   onNavigate: (page: NavSectionId) => void;
 }) {
-  const { auth, api } = useAuthSession();
+  const { api } = useApiClient();
   const { activeCase } = useActiveCase();
-  const canExport = roleHasPermission(auth.session?.role, 'REPORT_EXPORT');
 
   const [investigations, setInvestigations] = useState<InvestigationResponseDto[]>([]);
   const [selectedInvId, setSelectedInvId] = useState('');
@@ -88,7 +86,6 @@ export function ReportsPage({
 
   const handleGenerate = async (e: FormEvent) => {
     e.preventDefault();
-    if (!canExport) return;
     setError(null);
 
     const rptErr = validateDomainIdentifier(reportId, 'Report ID');
@@ -178,91 +175,85 @@ export function ReportsPage({
       <div className="grid gap-5 lg:grid-cols-2">
         <ManuscriptCard
           title="Generate Investigation Report"
-          subtitle="Requires REPORT_EXPORT permission (Admin, LeadInvestigator, Analyst)"
+          subtitle="Deterministic JSON, CSV, or escaped HTML archive"
           badge={<ManuscriptSeal label={`CASE: ${activeCase.case_code}`} tone="gold" />}
         >
-          {canExport ? (
-            <form onSubmit={(e) => void handleGenerate(e)} className="space-y-3">
-              <FormField id="rpt-inv-select" label="Target Investigation" required>
-                {investigations.length > 0 ? (
-                  <ManuscriptSelect
-                    id="rpt-inv-select"
-                    value={selectedInvId}
-                    onChange={(e) => setSelectedInvId(e.target.value)}
-                  >
-                    {investigations.map((inv) => (
-                      <option key={inv.investigation_id} value={inv.investigation_id}>
-                        {inv.investigation_id} ({inv.mode} · {inv.status})
-                      </option>
-                    ))}
-                  </ManuscriptSelect>
-                ) : (
-                  <ManuscriptInput
-                    id="rpt-inv-select"
-                    value={selectedInvId}
-                    onChange={(e) => setSelectedInvId(e.target.value)}
-                    placeholder="inv-..."
-                  />
-                )}
-              </FormField>
+          <form onSubmit={(e) => void handleGenerate(e)} className="space-y-3">
+            <FormField id="rpt-inv-select" label="Target Investigation" required>
+              {investigations.length > 0 ? (
+                <ManuscriptSelect
+                  id="rpt-inv-select"
+                  value={selectedInvId}
+                  onChange={(e) => setSelectedInvId(e.target.value)}
+                >
+                  {investigations.map((inv) => (
+                    <option key={inv.investigation_id} value={inv.investigation_id}>
+                      {inv.investigation_id} ({inv.mode} · {inv.status})
+                    </option>
+                  ))}
+                </ManuscriptSelect>
+              ) : (
+                <ManuscriptInput
+                  id="rpt-inv-select"
+                  value={selectedInvId}
+                  onChange={(e) => setSelectedInvId(e.target.value)}
+                  placeholder="inv-..."
+                />
+              )}
+            </FormField>
 
-              <div className="grid gap-3 sm:grid-cols-3">
-                <FormField id="rpt-id" label="Report ID" required>
-                  <ManuscriptInput
-                    id="rpt-id"
-                    value={reportId}
-                    onChange={(e) => setReportId(e.target.value)}
-                  />
-                </FormField>
-
-                <FormField id="rpt-format" label="Format" required>
-                  <ManuscriptSelect
-                    id="rpt-format"
-                    value={format}
-                    onChange={(e) => setFormat(e.target.value as ReportFormat)}
-                  >
-                    <option value="json">JSON (Schema v1)</option>
-                    <option value="csv">CSV (Escaped)</option>
-                    <option value="html">HTML (Escaped)</option>
-                  </ManuscriptSelect>
-                </FormField>
-
-                <FormField id="rpt-redaction" label="Redaction Policy">
-                  <ManuscriptSelect
-                    id="rpt-redaction"
-                    value={redactionPolicy}
-                    onChange={(e) =>
-                      setRedactionPolicy(e.target.value as RedactionPolicy)
-                    }
-                  >
-                    <option value="standard">Standard</option>
-                    <option value="strict">Strict</option>
-                  </ManuscriptSelect>
-                </FormField>
-              </div>
-
-              <FormField
-                id="rpt-notes"
-                label="Investigator Notes (Optional, one per line)"
-              >
-                <ManuscriptTextarea
-                  id="rpt-notes"
-                  rows={2}
-                  value={notesText}
-                  onChange={(e) => setNotesText(e.target.value)}
-                  placeholder="Context or scope note (never paste secrets or private tokens)..."
+            <div className="grid gap-3 sm:grid-cols-3">
+              <FormField id="rpt-id" label="Report ID" required>
+                <ManuscriptInput
+                  id="rpt-id"
+                  value={reportId}
+                  onChange={(e) => setReportId(e.target.value)}
                 />
               </FormField>
 
-              <ManuscriptButton type="submit" disabled={loading}>
-                {loading ? 'Generating Report...' : 'Generate & Export Artifact'}
-              </ManuscriptButton>
-            </form>
-          ) : (
-            <p className="text-xs text-[#8B261D]">
-              Read-only role ({auth.session?.role}): report generation (`REPORT_EXPORT`) is disabled. You may still fetch existing session-cached report IDs below.
-            </p>
-          )}
+              <FormField id="rpt-format" label="Format" required>
+                <ManuscriptSelect
+                  id="rpt-format"
+                  value={format}
+                  onChange={(e) => setFormat(e.target.value as ReportFormat)}
+                >
+                  <option value="json">JSON (Schema v1)</option>
+                  <option value="csv">CSV (Escaped)</option>
+                  <option value="html">HTML (Escaped)</option>
+                </ManuscriptSelect>
+              </FormField>
+
+              <FormField id="rpt-redaction" label="Redaction Policy">
+                <ManuscriptSelect
+                  id="rpt-redaction"
+                  value={redactionPolicy}
+                  onChange={(e) =>
+                    setRedactionPolicy(e.target.value as RedactionPolicy)
+                  }
+                >
+                  <option value="standard">Standard</option>
+                  <option value="strict">Strict</option>
+                </ManuscriptSelect>
+              </FormField>
+            </div>
+
+            <FormField
+              id="rpt-notes"
+              label="Investigator Notes (Optional, one per line)"
+            >
+              <ManuscriptTextarea
+                id="rpt-notes"
+                rows={2}
+                value={notesText}
+                onChange={(e) => setNotesText(e.target.value)}
+                placeholder="Context or scope note (never paste secrets or private tokens)..."
+              />
+            </FormField>
+
+            <ManuscriptButton type="submit" disabled={loading}>
+              {loading ? 'Generating Report...' : 'Generate & Export Artifact'}
+            </ManuscriptButton>
+          </form>
         </ManuscriptCard>
 
         <div className="space-y-4">

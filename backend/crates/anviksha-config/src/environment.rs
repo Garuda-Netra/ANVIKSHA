@@ -13,10 +13,6 @@ use crate::app::{
 use crate::database::DatabaseConfig;
 use crate::error::{ConfigError, ConfigResult};
 use crate::logging::{LogFormat, LogLevel, LoggingConfig};
-use crate::oidc::{
-    OidcConfig, OidcConfigSpec, OidcSigningAlgorithm, DEFAULT_JWKS_CACHE_TTL_SECS,
-    DEFAULT_JWKS_MAX_KEYS, DEFAULT_JWKS_MIN_REFRESH_SECS, DEFAULT_OIDC_CLOCK_SKEW_SECS,
-};
 use crate::secrets::{ConnectorCredentials, SecretString};
 use crate::server::{ServerConfig, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT};
 use crate::storage::{EvidenceStorageConfig, DEFAULT_MAX_CAPTURE_BYTES};
@@ -49,16 +45,6 @@ pub const ENV_REDDIT_CLIENT_ID: &str = "ANVIKSHA_REDDIT_CLIENT_ID";
 pub const ENV_REDDIT_CLIENT_SECRET: &str = "ANVIKSHA_REDDIT_CLIENT_SECRET";
 pub const ENV_REDDIT_USER_AGENT: &str = "ANVIKSHA_REDDIT_USER_AGENT";
 pub const ENV_REDDIT_REDIRECT_URI: &str = "ANVIKSHA_REDDIT_REDIRECT_URI";
-
-pub const ENV_OIDC_ISSUER_URL: &str = "ANVIKSHA_OIDC_ISSUER_URL";
-pub const ENV_OIDC_AUDIENCE: &str = "ANVIKSHA_OIDC_AUDIENCE";
-pub const ENV_OIDC_JWKS_URL: &str = "ANVIKSHA_OIDC_JWKS_URL";
-pub const ENV_OIDC_DISCOVERY_URL: &str = "ANVIKSHA_OIDC_DISCOVERY_URL";
-pub const ENV_OIDC_ALLOWED_ALGS: &str = "ANVIKSHA_OIDC_ALLOWED_ALGS";
-pub const ENV_OIDC_CLOCK_SKEW_SECS: &str = "ANVIKSHA_OIDC_CLOCK_SKEW_SECS";
-pub const ENV_OIDC_JWKS_CACHE_TTL_SECS: &str = "ANVIKSHA_OIDC_JWKS_CACHE_TTL_SECS";
-pub const ENV_OIDC_JWKS_MAX_KEYS: &str = "ANVIKSHA_OIDC_JWKS_MAX_KEYS";
-pub const ENV_OIDC_JWKS_MIN_REFRESH_SECS: &str = "ANVIKSHA_OIDC_JWKS_MIN_REFRESH_SECS";
 
 /// Loads and validates `AppConfig` from the current process environment (`std::env::vars`).
 pub fn load_from_process_env() -> ConfigResult<AppConfig> {
@@ -174,7 +160,6 @@ fn parse_map(vars: &BTreeMap<String, String>) -> ConfigResult<AppConfig> {
         custom: BTreeMap::new(),
     };
 
-    let oidc = parse_optional_oidc(vars, environment)?;
     let mastodon = parse_optional_mastodon(vars)?;
     let reddit = parse_optional_reddit(vars, environment, &credentials)?;
 
@@ -189,7 +174,6 @@ fn parse_map(vars: &BTreeMap<String, String>) -> ConfigResult<AppConfig> {
         },
         proxy,
         credentials,
-        oidc,
         mastodon,
         reddit,
     };
@@ -259,101 +243,6 @@ fn parse_optional_secret(
 
 fn non_empty_var<'a>(vars: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
     vars.get(key).map(|s| s.trim()).filter(|s| !s.is_empty())
-}
-
-fn parse_optional_oidc(
-    vars: &BTreeMap<String, String>,
-    env: AppEnvironment,
-) -> ConfigResult<Option<OidcConfig>> {
-    let issuer = non_empty_var(vars, ENV_OIDC_ISSUER_URL);
-    let audience = non_empty_var(vars, ENV_OIDC_AUDIENCE);
-    let jwks = non_empty_var(vars, ENV_OIDC_JWKS_URL);
-    let discovery = non_empty_var(vars, ENV_OIDC_DISCOVERY_URL);
-
-    if issuer.is_none() && audience.is_none() && jwks.is_none() && discovery.is_none() {
-        return Ok(None);
-    }
-
-    let issuer_url = issuer
-        .ok_or(ConfigError::MissingRequired {
-            field: "oidc.issuer_url",
-            env_var: ENV_OIDC_ISSUER_URL,
-            context: "partial OIDC authentication configuration",
-        })?
-        .to_owned();
-    let audience_val = audience
-        .ok_or(ConfigError::MissingRequired {
-            field: "oidc.audience",
-            env_var: ENV_OIDC_AUDIENCE,
-            context: "partial OIDC authentication configuration",
-        })?
-        .to_owned();
-    let jwks_url = jwks
-        .ok_or(ConfigError::MissingRequired {
-            field: "oidc.jwks_url",
-            env_var: ENV_OIDC_JWKS_URL,
-            context: "partial OIDC authentication configuration",
-        })?
-        .to_owned();
-
-    let allowed_algorithms = match non_empty_var(vars, ENV_OIDC_ALLOWED_ALGS) {
-        Some(raw) => raw
-            .split(',')
-            .filter(|s| !s.trim().is_empty())
-            .map(OidcSigningAlgorithm::parse)
-            .collect::<ConfigResult<Vec<_>>>()?,
-        None => vec![OidcSigningAlgorithm::Rs256, OidcSigningAlgorithm::Es256],
-    };
-
-    let clock_skew_secs = match non_empty_var(vars, ENV_OIDC_CLOCK_SKEW_SECS) {
-        Some(raw) => parse_u64(raw, "oidc.clock_skew_secs", ENV_OIDC_CLOCK_SKEW_SECS)?,
-        None => DEFAULT_OIDC_CLOCK_SKEW_SECS,
-    };
-    let jwks_cache_ttl_secs = match non_empty_var(vars, ENV_OIDC_JWKS_CACHE_TTL_SECS) {
-        Some(raw) => parse_u64(
-            raw,
-            "oidc.jwks_cache_ttl_secs",
-            ENV_OIDC_JWKS_CACHE_TTL_SECS,
-        )?,
-        None => DEFAULT_JWKS_CACHE_TTL_SECS,
-    };
-    let jwks_max_keys = match non_empty_var(vars, ENV_OIDC_JWKS_MAX_KEYS) {
-        Some(raw) => usize::try_from(parse_u64(
-            raw,
-            "oidc.jwks_max_keys",
-            ENV_OIDC_JWKS_MAX_KEYS,
-        )?)
-        .map_err(|_| ConfigError::InvalidValue {
-            field: "oidc.jwks_max_keys",
-            env_var: Some(ENV_OIDC_JWKS_MAX_KEYS),
-            reason: "value overflows usize",
-        })?,
-        None => DEFAULT_JWKS_MAX_KEYS,
-    };
-    let jwks_min_refresh_secs = match non_empty_var(vars, ENV_OIDC_JWKS_MIN_REFRESH_SECS) {
-        Some(raw) => parse_u64(
-            raw,
-            "oidc.jwks_min_refresh_secs",
-            ENV_OIDC_JWKS_MIN_REFRESH_SECS,
-        )?,
-        None => DEFAULT_JWKS_MIN_REFRESH_SECS,
-    };
-
-    OidcConfig::try_new(
-        OidcConfigSpec {
-            issuer_url,
-            audience: audience_val,
-            jwks_url,
-            discovery_url: discovery.map(ToOwned::to_owned),
-            allowed_algorithms,
-            clock_skew_secs,
-            jwks_cache_ttl_secs,
-            jwks_max_keys,
-            jwks_min_refresh_secs,
-        },
-        env,
-    )
-    .map(Some)
 }
 
 fn parse_optional_mastodon(

@@ -14,9 +14,8 @@ import {
   ManuscriptInput,
 } from '../../design-system/FormControls';
 import { ManuscriptSeal } from '../../design-system/ManuscriptSeal';
-import { useActiveCase, useAuthSession } from '../../hooks';
+import { useActiveCase, useApiClient } from '../../hooks';
 import type { CaseResponseDto, InvestigationResponseDto } from '../../types/api';
-import { roleHasPermission } from '../../types/rbac';
 import {
   formatUtcDate,
   generateSafeId,
@@ -24,7 +23,7 @@ import {
 } from '../shared/validation';
 
 export function CasesPage() {
-  const { auth, api } = useAuthSession();
+  const { api } = useApiClient();
   const {
     cases,
     activeCaseId,
@@ -34,8 +33,6 @@ export function CasesPage() {
     reloadCases,
     addOrUpdateCase,
   } = useActiveCase();
-
-  const canCreateCase = roleHasPermission(auth.session?.role, 'CASE_CREATE');
 
   const [caseIdInput, setCaseIdInput] = useState(() => generateSafeId('case'));
   const [caseCodeInput, setCaseCodeInput] = useState('');
@@ -121,11 +118,11 @@ export function CasesPage() {
     <div>
       <PageHeader
         sanskritLabel="प्रकरण प्रबन्धन · Case Boundaries"
-        title="Authorized Investigation Cases"
-        subtitle="ANVIKSHA isolates every investigation, finding, graph entity, and evidence artifact inside an explicit case boundary authorized in PostgreSQL/SQLite."
+        title="Investigation Cases"
+        subtitle="ANVIKSHA isolates every investigation, finding, graph entity, and evidence artifact inside an explicit case boundary in PostgreSQL/SQLite."
         actions={
           <ManuscriptButton variant="secondary" onClick={() => void reloadCases()}>
-            Reload Accessible Cases
+            Reload Cases
           </ManuscriptButton>
         }
       />
@@ -142,12 +139,12 @@ export function CasesPage() {
             <LoadingState label="Loading authorized cases..." />
           ) : cases.length === 0 ? (
             <EmptyState
-              title="No Authorized Cases Accessible"
-              description="Either no cases exist yet or your authenticated investigator account has not been granted membership in an existing case."
+              title="No Cases Registered Yet"
+              description="Create a new investigation case on the right to begin scoping searches, graph entities, timeline events, and reports."
             />
           ) : (
             <ManuscriptCard
-              title={`Authorized Case Ledger (${cases.length})`}
+              title={`Investigation Case Ledger (${cases.length})`}
               subtitle="Select an active case to scope Search, Graph, Timeline, Evidence, and Report panels"
             >
               <div className="space-y-3">
@@ -260,62 +257,56 @@ export function CasesPage() {
         <div className="space-y-4">
           <ManuscriptCard
             title="Create New Case"
-            subtitle="Requires ADMIN or LEAD_INVESTIGATOR role"
+            subtitle="Provisions a new case-isolated investigation record"
           >
-            {canCreateCase ? (
-              <form onSubmit={(e) => void handleCreate(e)} className="space-y-3">
-                <FormField
+            <form onSubmit={(e) => void handleCreate(e)} className="space-y-3">
+              <FormField
+                id="new-case-id"
+                label="Case ID"
+                hint="Valid characters: A-Z, 0-9, -, _, ., :"
+                required
+              >
+                <ManuscriptInput
                   id="new-case-id"
-                  label="Case ID"
-                  hint="Valid characters: A-Z, 0-9, -, _, ., :"
-                  required
-                >
-                  <ManuscriptInput
-                    id="new-case-id"
-                    value={caseIdInput}
-                    onChange={(e) => setCaseIdInput(e.target.value)}
-                    placeholder="case-2026-001"
-                  />
-                </FormField>
+                  value={caseIdInput}
+                  onChange={(e) => setCaseIdInput(e.target.value)}
+                  placeholder="case-2026-001"
+                />
+              </FormField>
 
-                <FormField id="new-case-code" label="Case Code" required>
-                  <ManuscriptInput
-                    id="new-case-code"
-                    value={caseCodeInput}
-                    onChange={(e) => setCaseCodeInput(e.target.value)}
-                    placeholder="ANV-2026-001"
-                  />
-                </FormField>
+              <FormField id="new-case-code" label="Case Code" required>
+                <ManuscriptInput
+                  id="new-case-code"
+                  value={caseCodeInput}
+                  onChange={(e) => setCaseCodeInput(e.target.value)}
+                  placeholder="ANV-2026-001"
+                />
+              </FormField>
 
-                <FormField id="new-case-title" label="Case Title" required>
-                  <ManuscriptInput
-                    id="new-case-title"
-                    value={titleInput}
-                    onChange={(e) => setTitleInput(e.target.value)}
-                    placeholder="Public Handle Attribution Review"
-                  />
-                </FormField>
+              <FormField id="new-case-title" label="Case Title" required>
+                <ManuscriptInput
+                  id="new-case-title"
+                  value={titleInput}
+                  onChange={(e) => setTitleInput(e.target.value)}
+                  placeholder="Public Handle Attribution Review"
+                />
+              </FormField>
 
-                {createError ? <ErrorAlert message={createError} /> : null}
-                {createSuccess ? (
-                  <p className="rounded border border-[#265C4B]/45 bg-[#265C4B]/10 p-2.5 text-xs text-[#1B4538]">
-                    {createSuccess}
-                  </p>
-                ) : null}
+              {createError ? <ErrorAlert message={createError} /> : null}
+              {createSuccess ? (
+                <p className="rounded border border-[#265C4B]/45 bg-[#265C4B]/10 p-2.5 text-xs text-[#1B4538]">
+                  {createSuccess}
+                </p>
+              ) : null}
 
-                <ManuscriptButton
-                  type="submit"
-                  className="w-full"
-                  disabled={creating}
-                >
-                  {creating ? 'Creating Case...' : 'Create Authorized Case'}
-                </ManuscriptButton>
-              </form>
-            ) : (
-              <p className="text-xs leading-relaxed text-[#5C4838]">
-                Your current role (<strong>{auth.session?.role ?? 'UNKNOWN'}</strong>) does not hold <span className="font-forensic-mono">CASE_CREATE</span> permission. Contact a Lead Investigator or Administrator to provision a new case.
-              </p>
-            )}
+              <ManuscriptButton
+                type="submit"
+                className="w-full"
+                disabled={creating}
+              >
+                {creating ? 'Creating Case...' : 'Create Investigation Case'}
+              </ManuscriptButton>
+            </form>
           </ManuscriptCard>
 
           <CapabilityBoundaryNotice

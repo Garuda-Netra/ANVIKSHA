@@ -11,22 +11,16 @@ import {
   SettingsPage,
   TimelinePage,
 } from '../features';
-import { ActiveCaseProvider, AuthProvider, useAuthSession } from '../hooks';
+import { ActiveCaseProvider, ApiProvider } from '../hooks';
 import type { FrontendRuntimeConfig, NavSectionId } from '../types/identity';
 import { AppShell } from './AppShell';
-import { AuthGate } from './AuthGate';
 
 function WorkspaceRouter({
   initialPage = 'dashboard',
 }: {
   initialPage?: NavSectionId;
 }) {
-  const { auth } = useAuthSession();
   const [activePage, setActivePage] = useState<NavSectionId>(initialPage);
-
-  if (auth.status !== 'authenticated') {
-    return <AuthGate />;
-  }
 
   return (
     <AppShell activePage={activePage} onNavigate={setActivePage}>
@@ -63,24 +57,18 @@ function WorkspaceRouter({
 export function App({
   runtimeConfig,
   fetchImpl,
-  onExternalRedirect,
   initialPage,
 }: {
   runtimeConfig?: FrontendRuntimeConfig;
   fetchImpl?: typeof fetch;
-  onExternalRedirect?: (url: string) => void;
   initialPage?: NavSectionId;
 }) {
   return (
-    <AuthProvider
-      runtimeConfig={runtimeConfig}
-      fetchImpl={fetchImpl}
-      onExternalRedirect={onExternalRedirect}
-    >
+    <ApiProvider runtimeConfig={runtimeConfig} fetchImpl={fetchImpl}>
       <ActiveCaseProvider>
         <WorkspaceRouter initialPage={initialPage} />
       </ActiveCaseProvider>
-    </AuthProvider>
+    </ApiProvider>
   );
 }
 

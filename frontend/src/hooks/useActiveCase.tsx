@@ -9,7 +9,7 @@ import {
 } from 'react';
 import { ApiClientError } from '../api';
 import type { CaseResponseDto } from '../types/api';
-import { useAuthSession } from './useAuthSession';
+import { useApiClient } from './useApiClient';
 
 export interface ActiveCaseContextValue {
   cases: CaseResponseDto[];
@@ -26,7 +26,7 @@ export interface ActiveCaseContextValue {
 const ActiveCaseContext = createContext<ActiveCaseContextValue | null>(null);
 
 export function ActiveCaseProvider({ children }: { children: ReactNode }) {
-  const { auth, api } = useAuthSession();
+  const { api } = useApiClient();
   const [cases, setCases] = useState<CaseResponseDto[]>([]);
   const [activeCaseId, setActiveCaseId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -34,11 +34,6 @@ export function ActiveCaseProvider({ children }: { children: ReactNode }) {
   const [lastRequestId, setLastRequestId] = useState<string | null>(null);
 
   const reloadCases = useCallback(async () => {
-    if (auth.status !== 'authenticated') {
-      setCases([]);
-      setActiveCaseId(null);
-      return [];
-    }
     setLoading(true);
     setError(null);
     try {
@@ -56,24 +51,17 @@ export function ActiveCaseProvider({ children }: { children: ReactNode }) {
       const msg =
         err instanceof ApiClientError
           ? `${err.errorCode}: ${err.message}`
-          : 'Failed to load authorized cases.';
+          : 'Failed to load cases.';
       setError(msg);
       return [];
     } finally {
       setLoading(false);
     }
-  }, [api, auth.status]);
+  }, [api]);
 
-  // Clear or reload case state strictly when authenticated principal changes or logs out.
   useEffect(() => {
-    if (auth.status === 'authenticated' && auth.session) {
-      void reloadCases();
-    } else {
-      setCases([]);
-      setActiveCaseId(null);
-      setError(null);
-    }
-  }, [auth.session?.investigator_id, auth.status, reloadCases]);
+    void reloadCases();
+  }, [reloadCases]);
 
   const selectCase = useCallback(
     (caseId: string | null) => {

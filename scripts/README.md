@@ -1,5 +1,7 @@
 # ANVIKSHA Helper Scripts
 
-This directory is reserved for development workflow helpers, database migration utilities, and Linux packaging/CI verification scripts (Kali Linux, Ubuntu, Debian) in upcoming implementation stages.
+Development and verification utilities for ANVIKSHA:
 
-*Status: Planned (Stage 1+).*
+- `verify-postgres.sh` — Runs PostgreSQL runtime and migration (`0001`–`0004`) contract verification against `ANVIKSHA_TEST_POSTGRES_URL` or an ephemeral Docker PostgreSQL 16 container (`--ephemeral-docker`).
+
+See [PostgreSQL Runtime Testing Guide](../docs/POSTGRES_TESTING.md) for usage instructions.

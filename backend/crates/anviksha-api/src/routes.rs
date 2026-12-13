@@ -1,10 +1,10 @@
-//! Versioned Axum REST router and endpoint handlers for `anviksha-api`.
+//! Versioned Axum REST router and endpoint handlers for `anviksha-api` (no-login local workstation API).
 
 use std::collections::BTreeMap;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -34,8 +34,8 @@ use crate::dto::{
     IntelEntityDto, IntelQueryParamsDto, IntelQueryResponseDto, IntelRelationshipDetailDto,
     IntelRelationshipDto, InvestigationDetailResponseDto, InvestigationExecutionResponseDto,
     InvestigationResponseDto, ListEntitiesQueryDto, ListRelationshipsQueryDto,
-    ReviewRelationshipRequestDto, RunCorrelationResponseDto, SessionIdentityResponseDto,
-    StartDeepInvestigationRequestDto, StartInvestigationRequestDto, UnifiedTimelineResponseDto,
+    ReviewRelationshipRequestDto, RunCorrelationResponseDto, StartDeepInvestigationRequestDto,
+    StartInvestigationRequestDto, UnifiedTimelineResponseDto,
 };
 use crate::error::{error_envelope, ok_envelope, ApiError, RequestId};
 use crate::openapi::build_openapi_spec;
@@ -53,7 +53,6 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/health", get(health_handler))
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/openapi.json", get(openapi_handler))
-        .route("/api/v1/auth/session", get(auth_session_handler))
         .route(
             "/api/v1/deep-investigations/capabilities",
             get(list_deep_capabilities_handler),
@@ -168,39 +167,10 @@ async fn openapi_handler(Extension(req_id): Extension<RequestId>) -> Response {
     ok_envelope(StatusCode::OK, &req_id, build_openapi_spec())
 }
 
-async fn auth_session_handler(
-    State(state): State<ApiState>,
-    Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
-) -> Response {
-    match state.auth.authenticate(&headers).await {
-        Ok(ctx) => ok_envelope(
-            StatusCode::OK,
-            &req_id,
-            SessionIdentityResponseDto {
-                investigator_id: ctx.actor().id().as_str().to_owned(),
-                username: ctx.actor().username().to_owned(),
-                role: ctx.actor().role().as_str(),
-                active: ctx.actor().is_active(),
-                authorized_case_ids: ctx
-                    .authorized_cases()
-                    .iter()
-                    .map(|c| c.as_str().to_owned())
-                    .collect(),
-            },
-        ),
-        Err(err) => err.into_response_with_id(&req_id),
-    }
-}
-
 async fn list_deep_capabilities_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
 ) -> Response {
-    if let Err(err) = state.auth.authenticate(&headers).await {
-        return err.into_response_with_id(&req_id);
-    }
     let diag_map: BTreeMap<String, _> = state
         .engine
         .connector_diagnostics_listing()
@@ -250,10 +220,9 @@ async fn unsupported_route_handler(Extension(req_id): Extension<RequestId>) -> R
 async fn create_case_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     payload: Result<Json<CreateCaseRequestDto>, JsonRejection>,
 ) -> Response {
-    match create_case_inner(&state, &headers, payload).await {
+    match create_case_inner(&state, payload).await {
         Ok(dto) => ok_envelope(StatusCode::CREATED, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -261,32 +230,30 @@ async fn create_case_handler(
 
 async fn create_case_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     payload: Result<Json<CreateCaseRequestDto>, JsonRejection>,
 ) -> Result<CaseResponseDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
+    let Json(req) = payload.map_err(ApiError::from)?;
+    let case_id = CaseId::new(&req.id)?;
+    let operator_id = state.ensure_local_operator().await?;
+    let ctx = state.local_access_context([case_id.clone()])?;
     state.policy.enforce(
         Some(&ctx),
         &AuthorizationRequest::global(Permission::CaseCreate),
     )?;
 
-    let Json(req) = payload.map_err(ApiError::from)?;
-    let case_id = CaseId::new(&req.id)?;
     let now = Timestamp::now_utc()?;
-
-    // Never trust client-supplied investigator IDs; derive lead from verified AccessContext.
     let case = CaseIdentity::new(
         case_id,
         req.case_code,
         req.title,
-        ctx.actor().id().clone(),
+        operator_id.clone(),
         CaseStatus::Open,
         now,
     )?;
 
     let mut tx = state.pool.begin_tx().await?;
     CaseRepository::create(&mut tx, &case).await?;
-    CaseMembershipRepository::grant(&mut tx, case.id(), ctx.actor().id(), now).await?;
+    CaseMembershipRepository::grant(&mut tx, case.id(), &operator_id, now).await?;
     tx.commit().await?;
     Ok(CaseResponseDto::from(&case))
 }
@@ -294,57 +261,32 @@ async fn create_case_inner(
 async fn list_cases_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
 ) -> Response {
-    match list_cases_inner(&state, &headers).await {
+    match list_cases_inner(&state).await {
         Ok(list) => ok_envelope(StatusCode::OK, &req_id, list),
         Err(err) => err.into_response_with_id(&req_id),
     }
 }
 
-async fn list_cases_inner(
-    state: &ApiState,
-    headers: &HeaderMap,
-) -> Result<Vec<CaseResponseDto>, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
+async fn list_cases_inner(state: &ApiState) -> Result<Vec<CaseResponseDto>, ApiError> {
     let all_cases = CaseRepository::list_all(&state.pool).await?;
-
-    let authorized_cases = all_cases
-        .iter()
-        .filter(|case| {
-            state
-                .policy
-                .enforce(
-                    Some(&ctx),
-                    &AuthorizationRequest::for_case(Permission::CaseView, case.id().clone()),
-                )
-                .is_ok()
-        })
-        .map(CaseResponseDto::from)
-        .collect();
-
-    Ok(authorized_cases)
+    Ok(all_cases.iter().map(CaseResponseDto::from).collect())
 }
 
 async fn get_case_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path(raw_case_id): Path<String>,
 ) -> Response {
-    match get_case_inner(&state, &headers, &raw_case_id).await {
+    match get_case_inner(&state, &raw_case_id).await {
         Ok(dto) => ok_envelope(StatusCode::OK, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
 }
 
-async fn get_case_inner(
-    state: &ApiState,
-    headers: &HeaderMap,
-    raw_case_id: &str,
-) -> Result<CaseResponseDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
+async fn get_case_inner(state: &ApiState, raw_case_id: &str) -> Result<CaseResponseDto, ApiError> {
     let case_id = CaseId::new(raw_case_id)?;
+    let ctx = state.local_access_context([case_id.clone()])?;
     state.policy.enforce(
         Some(&ctx),
         &AuthorizationRequest::for_case(Permission::CaseView, case_id.clone()),
@@ -357,11 +299,10 @@ async fn get_case_inner(
 async fn start_investigation_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path(raw_case_id): Path<String>,
     payload: Result<Json<StartInvestigationRequestDto>, JsonRejection>,
 ) -> Response {
-    match start_investigation_inner(&state, &headers, &raw_case_id, payload).await {
+    match start_investigation_inner(&state, &raw_case_id, payload).await {
         Ok(dto) => ok_envelope(StatusCode::CREATED, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -369,18 +310,10 @@ async fn start_investigation_handler(
 
 async fn start_investigation_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
     payload: Result<Json<StartInvestigationRequestDto>, JsonRejection>,
 ) -> Result<InvestigationExecutionResponseDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
-
-    state.policy.enforce(
-        Some(&ctx),
-        &AuthorizationRequest::for_case(Permission::InvestigationManage, case_id.clone()),
-    )?;
-
     let Json(req) = payload.map_err(ApiError::from)?;
     let investigation_id = InvestigationId::new(&req.investigation_id)?;
     let mode = req.parse_mode()?;
@@ -393,13 +326,20 @@ async fn start_investigation_inner(
     let input = req.parse_search_input()?;
     let allowed_connectors = req.parse_allowed_connectors()?;
 
+    let operator_id = state.ensure_local_operator().await?;
+    let ctx = state.local_access_context([case_id.clone()])?;
+    state.policy.enforce(
+        Some(&ctx),
+        &AuthorizationRequest::for_case(Permission::InvestigationManage, case_id.clone()),
+    )?;
+
     // Ensure case exists before launching orchestration.
     let _ = CaseRepository::get_by_id(&state.pool, &case_id).await?;
 
     let engine_req = InvestigationRequest {
         investigation_id,
         case_id,
-        investigator_id: ctx.actor().id().clone(),
+        investigator_id: operator_id,
         input,
         scope: InvestigationScope {
             mode,
@@ -422,11 +362,10 @@ async fn start_investigation_inner(
 async fn start_deep_investigation_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path(raw_case_id): Path<String>,
     payload: Result<Json<StartDeepInvestigationRequestDto>, JsonRejection>,
 ) -> Response {
-    match start_deep_investigation_inner(&state, &headers, &raw_case_id, payload).await {
+    match start_deep_investigation_inner(&state, &raw_case_id, payload).await {
         Ok(dto) => ok_envelope(StatusCode::CREATED, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -434,18 +373,10 @@ async fn start_deep_investigation_handler(
 
 async fn start_deep_investigation_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
     payload: Result<Json<StartDeepInvestigationRequestDto>, JsonRejection>,
 ) -> Result<DeepInvestigationExecutionResponseDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
-
-    state.policy.enforce(
-        Some(&ctx),
-        &AuthorizationRequest::for_case(Permission::InvestigationManage, case_id.clone()),
-    )?;
-
     let Json(req) = payload.map_err(ApiError::from)?;
     let investigation_id = InvestigationId::new(&req.investigation_id)?;
     let capability = req.parse_capability()?;
@@ -453,12 +384,19 @@ async fn start_deep_investigation_inner(
     let allowed_connectors = req.parse_allowed_connectors()?;
     req.validate_snapshots_for_case(&case_id)?;
 
+    let operator_id = state.ensure_local_operator().await?;
+    let ctx = state.local_access_context([case_id.clone()])?;
+    state.policy.enforce(
+        Some(&ctx),
+        &AuthorizationRequest::for_case(Permission::InvestigationManage, case_id.clone()),
+    )?;
+
     let _ = CaseRepository::get_by_id(&state.pool, &case_id).await?;
 
     let deep_req = DeepInvestigationRequest {
         investigation_id,
         case_id,
-        investigator_id: ctx.actor().id().clone(),
+        investigator_id: operator_id,
         query: DeepCollectionQuery {
             capability,
             target,
@@ -486,10 +424,9 @@ async fn start_deep_investigation_inner(
 async fn list_investigations_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path(raw_case_id): Path<String>,
 ) -> Response {
-    match list_investigations_inner(&state, &headers, &raw_case_id).await {
+    match list_investigations_inner(&state, &raw_case_id).await {
         Ok(list) => ok_envelope(StatusCode::OK, &req_id, list),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -497,12 +434,10 @@ async fn list_investigations_handler(
 
 async fn list_investigations_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
 ) -> Result<Vec<InvestigationResponseDto>, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
-
+    let ctx = state.local_access_context([case_id.clone()])?;
     state.policy.enforce(
         Some(&ctx),
         &AuthorizationRequest::for_case(Permission::InvestigationView, case_id.clone()),
@@ -516,10 +451,9 @@ async fn list_investigations_inner(
 async fn get_investigation_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path((raw_case_id, raw_investigation_id)): Path<(String, String)>,
 ) -> Response {
-    match get_investigation_inner(&state, &headers, &raw_case_id, &raw_investigation_id).await {
+    match get_investigation_inner(&state, &raw_case_id, &raw_investigation_id).await {
         Ok(dto) => ok_envelope(StatusCode::OK, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -527,13 +461,12 @@ async fn get_investigation_handler(
 
 async fn get_investigation_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
     raw_investigation_id: &str,
 ) -> Result<InvestigationDetailResponseDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
     let investigation_id = InvestigationId::new(raw_investigation_id)?;
+    let ctx = state.local_access_context([case_id.clone()])?;
 
     let (inv, findings) = state
         .engine
@@ -549,10 +482,9 @@ async fn get_investigation_inner(
 async fn list_case_findings_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path(raw_case_id): Path<String>,
 ) -> Response {
-    match list_case_findings_inner(&state, &headers, &raw_case_id).await {
+    match list_case_findings_inner(&state, &raw_case_id).await {
         Ok(list) => ok_envelope(StatusCode::OK, &req_id, list),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -560,12 +492,10 @@ async fn list_case_findings_handler(
 
 async fn list_case_findings_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
 ) -> Result<Vec<FindingResponseDto>, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
-
+    let ctx = state.local_access_context([case_id.clone()])?;
     state.policy.enforce(
         Some(&ctx),
         &AuthorizationRequest::for_case(Permission::FindingView, case_id.clone()),
@@ -579,11 +509,10 @@ async fn list_case_findings_inner(
 async fn generate_report_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path(raw_case_id): Path<String>,
     payload: Result<Json<GenerateReportRequestDto>, JsonRejection>,
 ) -> Response {
-    match generate_report_inner(&state, &headers, &raw_case_id, payload).await {
+    match generate_report_inner(&state, &raw_case_id, payload).await {
         Ok(dto) => ok_envelope(StatusCode::CREATED, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -591,24 +520,23 @@ async fn generate_report_handler(
 
 async fn generate_report_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
     payload: Result<Json<GenerateReportRequestDto>, JsonRejection>,
 ) -> Result<GeneratedReportResponseDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
-
-    state.policy.enforce(
-        Some(&ctx),
-        &AuthorizationRequest::for_case(Permission::ReportExport, case_id.clone()),
-    )?;
-
     let Json(req) = payload.map_err(ApiError::from)?;
     let report_id = ReportId::new(&req.report_id)?;
     let investigation_id = InvestigationId::new(&req.investigation_id)?;
     let format = req.parse_format()?;
     let redaction = req.parse_redaction_policy()?;
     let report_version = req.report_version.unwrap_or(1);
+
+    let _ = state.ensure_local_operator().await?;
+    let ctx = state.local_access_context([case_id.clone()])?;
+    state.policy.enforce(
+        Some(&ctx),
+        &AuthorizationRequest::for_case(Permission::ReportExport, case_id.clone()),
+    )?;
 
     let case = CaseRepository::get_by_id(&state.pool, &case_id).await?;
     let (inv, findings) = state
@@ -695,10 +623,9 @@ async fn generate_report_inner(
 async fn get_report_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path((raw_case_id, raw_report_id)): Path<(String, String)>,
 ) -> Response {
-    match get_report_inner(&state, &headers, &raw_case_id, &raw_report_id).await {
+    match get_report_inner(&state, &raw_case_id, &raw_report_id).await {
         Ok(dto) => ok_envelope(StatusCode::OK, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -706,14 +633,12 @@ async fn get_report_handler(
 
 async fn get_report_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
     raw_report_id: &str,
 ) -> Result<GeneratedReportResponseDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
     let report_id = ReportId::new(raw_report_id)?;
-
+    let ctx = state.local_access_context([case_id.clone()])?;
     state.policy.enforce(
         Some(&ctx),
         &AuthorizationRequest::for_case(Permission::ReportView, case_id.clone()),
@@ -729,10 +654,9 @@ async fn get_report_inner(
 async fn correlate_case_intel_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path(raw_case_id): Path<String>,
 ) -> Response {
-    match correlate_case_intel_inner(&state, &headers, &raw_case_id).await {
+    match correlate_case_intel_inner(&state, &raw_case_id).await {
         Ok(dto) => ok_envelope(StatusCode::OK, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -740,11 +664,11 @@ async fn correlate_case_intel_handler(
 
 async fn correlate_case_intel_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
 ) -> Result<RunCorrelationResponseDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
+    let _ = state.ensure_local_operator().await?;
+    let ctx = state.local_access_context([case_id.clone()])?;
     let _ = CaseRepository::get_by_id(&state.pool, &case_id).await?;
     let now = Timestamp::now_utc()?;
     let mut ledger = state.custody_ledger.lock().await;
@@ -758,11 +682,10 @@ async fn correlate_case_intel_inner(
 async fn list_case_entities_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path(raw_case_id): Path<String>,
     Query(query): Query<ListEntitiesQueryDto>,
 ) -> Response {
-    match list_case_entities_inner(&state, &headers, &raw_case_id, query).await {
+    match list_case_entities_inner(&state, &raw_case_id, query).await {
         Ok(list) => ok_envelope(StatusCode::OK, &req_id, list),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -770,12 +693,11 @@ async fn list_case_entities_handler(
 
 async fn list_case_entities_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
     query: ListEntitiesQueryDto,
 ) -> Result<Vec<IntelEntityDto>, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
+    let ctx = state.local_access_context([case_id.clone()])?;
     let entity_type = query.parse_entity_type()?;
     let limit = query.limit.unwrap_or(50).min(100);
     let offset = query.offset.unwrap_or(0);
@@ -790,10 +712,9 @@ async fn list_case_entities_inner(
 async fn get_case_entity_detail_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path((raw_case_id, raw_entity_id)): Path<(String, String)>,
 ) -> Response {
-    match get_case_entity_detail_inner(&state, &headers, &raw_case_id, &raw_entity_id).await {
+    match get_case_entity_detail_inner(&state, &raw_case_id, &raw_entity_id).await {
         Ok(dto) => ok_envelope(StatusCode::OK, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -801,13 +722,13 @@ async fn get_case_entity_detail_handler(
 
 async fn get_case_entity_detail_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
     raw_entity_id: &str,
 ) -> Result<IntelEntityDetailDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
     let entity_id = EntityId::new(raw_entity_id)?;
+    let _ = state.ensure_local_operator().await?;
+    let ctx = state.local_access_context([case_id.clone()])?;
     let _ = CaseRepository::get_by_id(&state.pool, &case_id).await?;
     let mut ledger = state.custody_ledger.lock().await;
     let detail = state
@@ -820,11 +741,10 @@ async fn get_case_entity_detail_inner(
 async fn list_case_relationships_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path(raw_case_id): Path<String>,
     Query(query): Query<ListRelationshipsQueryDto>,
 ) -> Response {
-    match list_case_relationships_inner(&state, &headers, &raw_case_id, query).await {
+    match list_case_relationships_inner(&state, &raw_case_id, query).await {
         Ok(list) => ok_envelope(StatusCode::OK, &req_id, list),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -832,12 +752,11 @@ async fn list_case_relationships_handler(
 
 async fn list_case_relationships_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
     query: ListRelationshipsQueryDto,
 ) -> Result<Vec<IntelRelationshipDto>, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
+    let ctx = state.local_access_context([case_id.clone()])?;
     let review_state = query.parse_review_state()?;
     let classification = query.parse_classification()?;
     let conflicts_only = query.has_conflicts_only.unwrap_or(false);
@@ -862,10 +781,9 @@ async fn list_case_relationships_inner(
 async fn get_case_relationship_detail_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path((raw_case_id, raw_rel_id)): Path<(String, String)>,
 ) -> Response {
-    match get_case_relationship_detail_inner(&state, &headers, &raw_case_id, &raw_rel_id).await {
+    match get_case_relationship_detail_inner(&state, &raw_case_id, &raw_rel_id).await {
         Ok(dto) => ok_envelope(StatusCode::OK, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -873,13 +791,12 @@ async fn get_case_relationship_detail_handler(
 
 async fn get_case_relationship_detail_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
     raw_rel_id: &str,
 ) -> Result<IntelRelationshipDetailDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
     let rel_id = RelationshipId::new(raw_rel_id)?;
+    let ctx = state.local_access_context([case_id.clone()])?;
     let _ = CaseRepository::get_by_id(&state.pool, &case_id).await?;
     let detail = state
         .engine
@@ -891,11 +808,10 @@ async fn get_case_relationship_detail_inner(
 async fn review_relationship_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path((raw_case_id, raw_rel_id)): Path<(String, String)>,
     payload: Result<Json<ReviewRelationshipRequestDto>, JsonRejection>,
 ) -> Response {
-    match review_relationship_inner(&state, &headers, &raw_case_id, &raw_rel_id, payload).await {
+    match review_relationship_inner(&state, &raw_case_id, &raw_rel_id, payload).await {
         Ok(dto) => ok_envelope(StatusCode::OK, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -903,17 +819,17 @@ async fn review_relationship_handler(
 
 async fn review_relationship_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
     raw_rel_id: &str,
     payload: Result<Json<ReviewRelationshipRequestDto>, JsonRejection>,
 ) -> Result<IntelRelationshipDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
     let rel_id = RelationshipId::new(raw_rel_id)?;
     let Json(req) = payload.map_err(ApiError::from)?;
     let new_state = req.parse_review_state()?;
     let now = Timestamp::now_utc()?;
+    let _ = state.ensure_local_operator().await?;
+    let ctx = state.local_access_context([case_id.clone()])?;
     let _ = CaseRepository::get_by_id(&state.pool, &case_id).await?;
 
     let updated = state
@@ -934,11 +850,10 @@ async fn review_relationship_inner(
 async fn query_case_intel_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path(raw_case_id): Path<String>,
     Query(params): Query<IntelQueryParamsDto>,
 ) -> Response {
-    match query_case_intel_inner(&state, &headers, &raw_case_id, params).await {
+    match query_case_intel_inner(&state, &raw_case_id, params).await {
         Ok(dto) => ok_envelope(StatusCode::OK, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -946,12 +861,12 @@ async fn query_case_intel_handler(
 
 async fn query_case_intel_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
     params: IntelQueryParamsDto,
 ) -> Result<IntelQueryResponseDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
+    let _ = state.ensure_local_operator().await?;
+    let ctx = state.local_access_context([case_id.clone()])?;
     let _ = CaseRepository::get_by_id(&state.pool, &case_id).await?;
 
     let query_kind = match params.kind.trim().to_ascii_lowercase().as_str() {
@@ -1004,10 +919,9 @@ async fn query_case_intel_inner(
 async fn get_case_timeline_handler(
     State(state): State<ApiState>,
     Extension(req_id): Extension<RequestId>,
-    headers: HeaderMap,
     Path(raw_case_id): Path<String>,
 ) -> Response {
-    match get_case_timeline_inner(&state, &headers, &raw_case_id).await {
+    match get_case_timeline_inner(&state, &raw_case_id).await {
         Ok(dto) => ok_envelope(StatusCode::OK, &req_id, dto),
         Err(err) => err.into_response_with_id(&req_id),
     }
@@ -1015,11 +929,11 @@ async fn get_case_timeline_handler(
 
 async fn get_case_timeline_inner(
     state: &ApiState,
-    headers: &HeaderMap,
     raw_case_id: &str,
 ) -> Result<UnifiedTimelineResponseDto, ApiError> {
-    let ctx = state.auth.authenticate(headers).await?;
     let case_id = CaseId::new(raw_case_id)?;
+    let _ = state.ensure_local_operator().await?;
+    let ctx = state.local_access_context([case_id.clone()])?;
     let _ = CaseRepository::get_by_id(&state.pool, &case_id).await?;
     let mut ledger = state.custody_ledger.lock().await;
     let tl = state

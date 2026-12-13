@@ -2,22 +2,17 @@
 
 use serde_json::{json, Value};
 
-/// Builds the machine-readable OpenAPI 3.1 specification for the implemented v1 API.
+/// Builds the machine-readable OpenAPI 3.1 specification for the implemented v1 API
+/// running in unauthenticated loopback local workstation mode.
 pub fn build_openapi_spec() -> Value {
     json!({
         "openapi": "3.1.0",
         "info": {
             "title": "ANVIKSHA (अन्वीक्षा) REST API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Evidence-backed OSINT and digital forensics platform REST API (Foundation Stage)."
+            "description": "Evidence-backed OSINT and digital forensics platform REST API (unauthenticated loopback local workstation mode)."
         },
         "components": {
-            "securitySchemes": {
-                "bearerAuth": {
-                    "type": "http",
-                    "scheme": "bearer"
-                }
-            },
             "schemas": {
                 "ErrorEnvelope": {
                     "type": "object",
@@ -98,7 +93,6 @@ pub fn build_openapi_spec() -> Value {
             "/health": {
                 "get": {
                     "summary": "Liveness & database connectivity health check",
-                    "security": [],
                     "responses": {
                         "200": { "description": "Service and database pool healthy" },
                         "503": { "description": "Database pool unavailable or service overloaded" }
@@ -108,7 +102,6 @@ pub fn build_openapi_spec() -> Value {
             "/api/v1/health": {
                 "get": {
                     "summary": "Versioned liveness & database connectivity health check",
-                    "security": [],
                     "responses": {
                         "200": { "description": "Service and database pool healthy" },
                         "503": { "description": "Database pool unavailable or service overloaded" }
@@ -118,108 +111,73 @@ pub fn build_openapi_spec() -> Value {
             "/api/v1/openapi.json": {
                 "get": {
                     "summary": "OpenAPI 3.1 specification for implemented endpoints",
-                    "security": [],
                     "responses": {
                         "200": { "description": "OpenAPI JSON document" }
-                    }
-                }
-            },
-            "/api/v1/auth/session": {
-                "get": {
-                    "summary": "Return trusted database-resolved investigator identity, role, and authorized case IDs for the authenticated bearer token",
-                    "security": [{ "bearerAuth": [] }],
-                    "responses": {
-                        "200": { "description": "Authenticated investigator session identity" },
-                        "401": { "description": "Missing, invalid, expired, or unmapped bearer token" }
                     }
                 }
             },
             "/api/v1/deep-investigations/capabilities": {
                 "get": {
                     "summary": "List registered Deep Search connectors, explicit capability descriptors, and safe diagnostics",
-                    "security": [{ "bearerAuth": [] }],
                     "responses": {
-                        "200": { "description": "Deep Search connector capability list" },
-                        "401": { "description": "Unauthenticated" }
+                        "200": { "description": "Deep Search connector capability list" }
                     }
                 }
             },
             "/api/v1/cases": {
                 "post": {
-                    "summary": "Create a new investigation case (lead_investigator derived from authenticated principal)",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["CASE_CREATE"],
+                    "summary": "Create a new investigation case assigned to the local workstation operator",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateCaseRequest" } } } },
                     "responses": {
                         "201": { "description": "Case created in CaseResponse envelope" },
                         "400": { "description": "Validation or JSON error" },
-                        "401": { "description": "Missing or invalid authentication" },
-                        "403": { "description": "Missing CASE_CREATE permission" },
                         "409": { "description": "Duplicate case ID or case_code" },
                         "413": { "description": "Payload exceeds max body size" }
                     }
                 },
                 "get": {
-                    "summary": "List cases accessible to the authenticated principal",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["CASE_VIEW (filtered per case)"],
+                    "summary": "List all investigation cases in local database",
                     "responses": {
-                        "200": { "description": "Authorized cases list" },
-                        "401": { "description": "Missing or invalid authentication" }
+                        "200": { "description": "Cases list" }
                     }
                 }
             },
             "/api/v1/cases/{case_id}": {
                 "get": {
                     "summary": "Get case details by ID",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["CASE_VIEW (case-scoped)"],
                     "responses": {
                         "200": { "description": "Case details" },
                         "400": { "description": "Invalid case_id" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Cross-case or RBAC denial" },
                         "404": { "description": "API case resource not found" }
                     }
                 }
             },
             "/api/v1/cases/{case_id}/investigations": {
                 "post": {
-                    "summary": "Execute an investigation run inside an authorized case",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["INVESTIGATION_MANAGE (case-scoped)"],
+                    "summary": "Execute an investigation run inside a case",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StartInvestigationRequest" } } } },
                     "responses": {
                         "201": { "description": "Investigation completed or completed with restrictions" },
                         "400": { "description": "Invalid request, malformed JSON, or SSRF policy block" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Target case not found" },
                         "413": { "description": "Payload too large" }
                     }
                 },
                 "get": {
-                    "summary": "List investigations for an authorized case",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["INVESTIGATION_VIEW (case-scoped)"],
+                    "summary": "List investigations for a case",
                     "responses": {
                         "200": { "description": "Case investigations list" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" }
+                        "404": { "description": "Target case not found" }
                     }
                 }
             },
             "/api/v1/cases/{case_id}/deep-investigations": {
                 "post": {
                     "summary": "Execute a capability-checked Deep Search investigation (Bluesky public AppView, allowlisted Mastodon federated instances, Reddit OAuth2 public REST API, or vaulted historical snapshots)",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["INVESTIGATION_MANAGE (case-scoped)"],
                     "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StartDeepInvestigationRequest" } } } },
                     "responses": {
                         "201": { "description": "Deep investigation completed or completed with restrictions" },
                         "400": { "description": "Invalid capability, search input, malformed JSON, or policy block" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Target case not found" },
                         "501": { "description": "Requested Deep Search capability unsupported by registered connectors" }
                     }
@@ -228,25 +186,17 @@ pub fn build_openapi_spec() -> Value {
             "/api/v1/cases/{case_id}/investigations/{investigation_id}": {
                 "get": {
                     "summary": "Retrieve investigation details and findings preserving epistemic statuses",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["INVESTIGATION_VIEW", "FINDING_VIEW (case-scoped)"],
                     "responses": {
                         "200": { "description": "Investigation and persisted findings" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Investigation not found" }
                     }
                 }
             },
             "/api/v1/cases/{case_id}/findings": {
                 "get": {
-                    "summary": "List findings for an authorized case preserving VERIFIED/OBSERVED/NOT_FOUND/RESTRICTED/UNAVAILABLE",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["FINDING_VIEW (case-scoped)"],
+                    "summary": "List findings for a case preserving VERIFIED/OBSERVED/NOT_FOUND/RESTRICTED/UNAVAILABLE",
                     "responses": {
                         "200": { "description": "Case findings list" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Target case not found" }
                     }
                 }
@@ -254,12 +204,8 @@ pub fn build_openapi_spec() -> Value {
             "/api/v1/cases/{case_id}/intel/correlate": {
                 "post": {
                     "summary": "Run cross-platform intelligence extraction and conservative correlation across case findings and verified vault snapshots",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["FINDING_MANAGE", "EVIDENCE_VIEW (case-scoped)"],
                     "responses": {
                         "200": { "description": "Correlation summary metrics" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Target case not found" }
                     }
                 }
@@ -267,12 +213,8 @@ pub fn build_openapi_spec() -> Value {
             "/api/v1/cases/{case_id}/intel/entities": {
                 "get": {
                     "summary": "List persisted case intelligence entities with redacted labels and bounded pagination",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["FINDING_VIEW (case-scoped)"],
                     "responses": {
                         "200": { "description": "Case intelligence entities" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Target case not found" }
                     }
                 }
@@ -280,12 +222,8 @@ pub fn build_openapi_spec() -> Value {
             "/api/v1/cases/{case_id}/intel/entities/{entity_id}": {
                 "get": {
                     "summary": "Retrieve intelligence entity details, connected relationships, and related timeline events",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["FINDING_VIEW", "EVIDENCE_VIEW (case-scoped)"],
                     "responses": {
                         "200": { "description": "Intelligence entity detail" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Entity or case not found" }
                     }
                 }
@@ -293,12 +231,8 @@ pub fn build_openapi_spec() -> Value {
             "/api/v1/cases/{case_id}/intel/relationships": {
                 "get": {
                     "summary": "List case intelligence relationships filtered by review_state, classification, or unresolved conflicts",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["FINDING_VIEW (case-scoped)"],
                     "responses": {
                         "200": { "description": "Case intelligence relationships" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Target case not found" }
                     }
                 }
@@ -306,12 +240,8 @@ pub fn build_openapi_spec() -> Value {
             "/api/v1/cases/{case_id}/intel/relationships/{relationship_id}": {
                 "get": {
                     "summary": "Retrieve relationship detail with endpoints, investigator review decisions, and correlation history",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["FINDING_VIEW (case-scoped)"],
                     "responses": {
                         "200": { "description": "Relationship detail" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Relationship or case not found" }
                     }
                 }
@@ -319,14 +249,10 @@ pub fn build_openapi_spec() -> Value {
             "/api/v1/cases/{case_id}/intel/relationships/{relationship_id}/review": {
                 "post": {
                     "summary": "Submit an optimistic-locked human review decision (SUGGESTED, ACCEPTED, REJECTED, NEEDS_REVIEW)",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["FINDING_MANAGE (case-scoped)"],
                     "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReviewRelationshipRequest" } } } },
                     "responses": {
                         "200": { "description": "Updated relationship with incremented version" },
                         "400": { "description": "Empty reason or invalid review_state" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized (e.g. Auditor) or cross-case denial" },
                         "404": { "description": "Relationship or case not found" },
                         "409": { "description": "Optimistic concurrency version conflict" }
                     }
@@ -334,14 +260,10 @@ pub fn build_openapi_spec() -> Value {
             },
             "/api/v1/cases/{case_id}/intel/query": {
                 "get": {
-                    "summary": "Run structured cross-platform intelligence queries within a single authorized case",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["FINDING_VIEW (case-scoped)"],
+                    "summary": "Run structured cross-platform intelligence queries within a case",
                     "responses": {
                         "200": { "description": "Cross-platform query results" },
                         "400": { "description": "Unsupported query kind or missing query parameter" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Target case not found" }
                     }
                 }
@@ -349,12 +271,8 @@ pub fn build_openapi_spec() -> Value {
             "/api/v1/cases/{case_id}/timeline": {
                 "get": {
                     "summary": "Build unified chronological case timeline preserving unavailable timestamps and deletion vs missing distinctions",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["FINDING_VIEW", "EVIDENCE_VIEW (case-scoped)"],
                     "responses": {
                         "200": { "description": "Unified chronological case timeline" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Target case not found" }
                     }
                 }
@@ -362,27 +280,19 @@ pub fn build_openapi_spec() -> Value {
             "/api/v1/cases/{case_id}/reports": {
                 "post": {
                     "summary": "Generate and export a redacted report artifact (JSON/CSV/HTML) with SHA-256 checksum",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["CASE_VIEW", "INVESTIGATION_VIEW", "FINDING_VIEW", "REPORT_VIEW", "REPORT_EXPORT (case-scoped)"],
                     "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GenerateReportRequest" } } } },
                     "responses": {
                         "201": { "description": "Generated report artifact" },
                         "400": { "description": "Invalid report request or unsupported format" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized, missing REPORT_EXPORT, or cross-case denial" },
                         "404": { "description": "Case or investigation not found" }
                     }
                 }
             },
             "/api/v1/cases/{case_id}/reports/{report_id}": {
                 "get": {
-                    "summary": "Retrieve a previously generated report artifact from the case-scoped session cache",
-                    "security": [{ "bearerAuth": [] }],
-                    "x-required-permissions": ["REPORT_VIEW (case-scoped)"],
+                    "summary": "Retrieve a previously generated report artifact from the case report cache",
                     "responses": {
                         "200": { "description": "Generated report artifact" },
-                        "401": { "description": "Unauthenticated" },
-                        "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Report not found in case report cache" }
                     }
                 }

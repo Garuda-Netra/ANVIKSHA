@@ -13,14 +13,13 @@ import {
   ManuscriptSelect,
 } from '../../design-system/FormControls';
 import { ManuscriptSeal } from '../../design-system/ManuscriptSeal';
-import { useActiveCase, useAuthSession } from '../../hooks';
+import { useActiveCase, useApiClient } from '../../hooks';
 import type {
   DeepConnectorCapabilitiesDto,
   InvestigationExecutionResponseDto,
   NormalInputKind,
 } from '../../types/api';
 import type { NavSectionId } from '../../types/identity';
-import { roleHasPermission } from '../../types/rbac';
 import { FindingsTable } from '../shared/FindingsTable';
 import { RequireActiveCase } from '../shared/RequireActiveCase';
 import {
@@ -42,9 +41,8 @@ export function NormalSearchPage({
 }: {
   onNavigate: (page: NavSectionId) => void;
 }) {
-  const { auth, api } = useAuthSession();
+  const { api } = useApiClient();
   const { activeCase } = useActiveCase();
-  const canManage = roleHasPermission(auth.session?.role, 'INVESTIGATION_MANAGE');
 
   const [inputKind, setInputKind] = useState<NormalInputKind>('username');
   const [inputValue, setInputValue] = useState('');
@@ -121,7 +119,6 @@ export function NormalSearchPage({
   };
 
   const handleExecute = async () => {
-    if (!canManage) return;
     setAwaitingConfirm(false);
     setRunning(true);
     setApiError(null);
@@ -258,10 +255,7 @@ export function NormalSearchPage({
 
         <div className="mt-4 flex flex-wrap items-center gap-3">
           {!running ? (
-            <ManuscriptButton
-              disabled={!canManage}
-              onClick={handlePrepareConfirm}
-            >
+            <ManuscriptButton onClick={handlePrepareConfirm}>
               Review & Confirm Investigation
             </ManuscriptButton>
           ) : (
@@ -269,11 +263,6 @@ export function NormalSearchPage({
               Cancel In-Flight Request
             </ManuscriptButton>
           )}
-          {!canManage ? (
-            <span className="text-xs font-medium text-[#8B261D]">
-              Permission INVESTIGATION_MANAGE required ({auth.session?.role} is read-only).
-            </span>
-          ) : null}
         </div>
 
         {awaitingConfirm ? (

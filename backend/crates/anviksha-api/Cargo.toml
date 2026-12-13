@@ -19,16 +19,12 @@ anviksha-intel.workspace = true
 anviksha-engine.workspace = true
 anviksha-reports.workspace = true
 anviksha-maltego.workspace = true
-async-trait.workspace = true
 axum.workspace = true
 http.workspace = true
-jsonwebtoken.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
-ring.workspace = true
+async-trait.workspace = true
 tower.workspace = true

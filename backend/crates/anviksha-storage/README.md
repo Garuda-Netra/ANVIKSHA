@@ -26,10 +26,10 @@ Asynchronous database connectivity, schema migrations, transaction support, and 
 ## 3. Migrations & Schema Differences
 
 Versioned SQL migrations live in:
-- `migrations/sqlite/0001_initial_schema.sql`, `0002_oidc_identity_and_case_memberships.sql`, `0003_intelligence_graph.sql`
-- `migrations/postgres/0001_initial_schema.sql`, `0002_oidc_identity_and_case_memberships.sql`, `0003_intelligence_graph.sql`
+- `migrations/sqlite/0001_initial_schema.sql`, `0002_oidc_identity_and_case_memberships.sql`, `0003_intelligence_graph.sql`, `0004_audit_immutability.sql`
+- `migrations/postgres/0001_initial_schema.sql`, `0002_oidc_identity_and_case_memberships.sql`, `0003_intelligence_graph.sql`, `0004_audit_immutability.sql`
 
-Tables created: `investigators`, `cases`, `investigations`, `evidence_metadata`, `findings`, `audit_events`, `investigator_oidc_mappings`, `case_memberships`, `intel_entities`, `intel_entity_evidence`, `intel_relationships`, `intel_relationship_evidence`, `intel_correlation_history`, and `intel_relationship_decisions`.
+Tables created: `investigators`, `cases`, `investigations`, `evidence_metadata`, `findings`, `audit_events`, `investigator_oidc_mappings` *(legacy schema table preserved for migration continuity)*, `case_memberships`, `intel_entities`, `intel_entity_evidence`, `intel_relationships`, `intel_relationship_evidence`, `intel_correlation_history`, and `intel_relationship_decisions`.
 
 Key differences between PostgreSQL and SQLite migrations:
 - **Timestamps:** PostgreSQL uses native `TIMESTAMPTZ` (decoded in UTC via `to_char(... AT TIME ZONE 'UTC', ...)`), whereas SQLite stores canonical UTC RFC 3339 `TEXT`.

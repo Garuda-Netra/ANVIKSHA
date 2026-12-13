@@ -41,15 +41,12 @@ export interface ApiClientOptions {
   baseUrl: string;
   timeoutMs: number;
   maxResponseBytes: number;
-  getToken: () => string | null;
-  onUnauthorized?: () => void;
   fetchImpl?: typeof fetch;
 }
 
 export interface RequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
-  requiresAuth?: boolean;
 }
 
 function isSuccessEnvelope<T>(payload: unknown): payload is ApiSuccessEnvelope<T> {
@@ -77,16 +74,12 @@ export class AnvikshaApiClient {
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
-  private readonly getToken: () => string | null;
-  private readonly onUnauthorized?: () => void;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: ApiClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.timeoutMs = options.timeoutMs;
     this.maxResponseBytes = options.maxResponseBytes;
-    this.getToken = options.getToken;
-    this.onUnauthorized = options.onUnauthorized;
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
   }
 
@@ -96,22 +89,9 @@ export class AnvikshaApiClient {
     body?: unknown,
     options: RequestOptions = {},
   ): Promise<{ data: T; requestId: string | null; status: number }> {
-    const requiresAuth = options.requiresAuth ?? true;
     const headers: Record<string, string> = {
       Accept: 'application/json',
     };
-
-    if (requiresAuth) {
-      const token = this.getToken()?.trim() ?? '';
-      if (!token) {
-        throw new ApiClientError({
-          status: 401,
-          errorCode: 'UNAUTHENTICATED',
-          message: 'Active investigator session required before calling this endpoint.',
-        });
-      }
-      headers.Authorization = `Bearer ${token}`;
-    }
 
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -185,10 +165,6 @@ export class AnvikshaApiClient {
           message: `Server returned non-JSON payload (HTTP ${response.status}).`,
           requestId: headerReqId,
         });
-      }
-
-      if (response.status === 401 && requiresAuth) {
-        this.onUnauthorized?.();
       }
 
       if (isSuccessEnvelope<T>(parsed)) {

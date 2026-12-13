@@ -1,16 +1,14 @@
 //! Daemon entrypoint for `anvikshad` HTTP API server.
 //!
 //! Reads validated environment configuration via `anviksha-config`, connects the database pool,
-//! runs pending migrations, binds the Axum server with `ProductionUnconfiguredAuthProvider`
-//! (failing closed on protected endpoints until a real identity provider is integrated),
-//! and serves `/health`, `/api/v1/health`, `/api/v1/openapi.json`, and protected `/api/v1/*` routes.
+//! runs pending migrations, ensures `inv-local-operator` exists, binds the Axum server strictly
+//! to loopback (`127.0.0.1` / `::1` / `localhost`), and serves `/health`, `/api/v1/health`,
+//! `/api/v1/openapi.json`, and unauthenticated `/api/v1/*` local workstation routes.
 
 use std::io::Write;
 use std::sync::Arc;
 
-use anviksha_api::{
-    build_router, crate_descriptor, ApiSecurityConfig, ApiState, OidcJwtAuthenticator,
-};
+use anviksha_api::{build_router, crate_descriptor, ApiSecurityConfig, ApiState};
 use anviksha_config::{load_from_process_env, AppEnvironment};
 use anviksha_connectors::{
     BlueskyCollectionBounds, BlueskyConnector, ConnectorRegistry, EvidenceImportConnector,
@@ -156,24 +154,12 @@ async fn main() {
         ..ApiSecurityConfig::production_default()
     };
 
-    let mut api_state = ApiState::new(pool.clone(), engine, security);
-    if let Some(oidc_cfg) = cfg.oidc {
-        match OidcJwtAuthenticator::from_config_http(pool, oidc_cfg) {
-            Ok(oidc_auth) => {
-                api_state = api_state.with_auth_provider(Arc::new(oidc_auth));
-                emit_stderr("anvikshad OIDC JWT authenticator enabled");
-            }
-            Err(_) => {
-                emit_stderr(
-                    "anvikshad OIDC initialization error: unable to configure JWKS HTTP client",
-                );
-                std::process::exit(1);
-            }
-        }
-    } else {
-        emit_stderr(
-            "anvikshad OIDC unconfigured; protected endpoints fail closed (401 UNAUTHORIZED)",
-        );
+    let api_state = ApiState::new(pool, engine, security);
+    if let Err(err) = api_state.ensure_local_operator().await {
+        emit_stderr(&format!(
+            "anvikshad failed preparing local workstation investigator record: {err:?}"
+        ));
+        std::process::exit(1);
     }
 
     let app = build_router(api_state);
@@ -188,7 +174,7 @@ async fn main() {
     };
 
     emit_stderr(&format!(
-        "anvikshad ({}) listening on http://{}",
+        "anvikshad ({}) listening on http://{} (unauthenticated loopback mode)",
         desc.name, bind_addr
     ));
 

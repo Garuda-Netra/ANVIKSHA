@@ -18,7 +18,6 @@ import type {
   InvestigationResponseDto,
   ReviewRelationshipRequestDto,
   RunCorrelationResponseDto,
-  SessionIdentityResponseDto,
   StartDeepInvestigationRequestDto,
   StartInvestigationRequestDto,
   UnifiedTimelineResponseDto,
@@ -41,16 +40,9 @@ export class AnvikshaEndpoints {
   }
 
   health(options?: RequestOptions) {
-    return this.client.request<HealthResponseDto>('GET', '/api/v1/health', undefined, {
-      ...options,
-      requiresAuth: false,
-    });
-  }
-
-  getSession(options?: RequestOptions) {
-    return this.client.request<SessionIdentityResponseDto>(
+    return this.client.request<HealthResponseDto>(
       'GET',
-      '/api/v1/auth/session',
+      '/api/v1/health',
       undefined,
       options,
     );

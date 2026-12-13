@@ -1,32 +1,29 @@
 //! # `anviksha-api` — Security-Hardened Axum REST API Foundation
 //!
 //! Exposes versioned `/api/v1/*` HTTP endpoints and `/health` over ANVIKSHA's shared
-//! orchestration, storage, evidence, security, and reporting layers.
+//! orchestration, storage, evidence, security, and reporting layers in unauthenticated
+//! loopback local-workstation mode.
 //!
 //! ## Security Guarantees
 //!
-//! - **Fail-Closed Auth Boundary ([`auth`]):** Protected routes enforce [`AuthProvider`]
-//!   resolution and never trust client-supplied investigator IDs. Production defaults to
-//!   [`ProductionUnconfiguredAuthProvider`] (denying all protected requests until wired).
-//! - **RBAC & Case Isolation:** Every endpoint validates [`anviksha_security::PolicyEngine`]
-//!   permissions on the target case boundary.
+//! - **Loopback-Restricted Binding:** Configuration restricts bind targets to loopback
+//!   (`127.0.0.1`, `::1`, or `localhost`) so an unauthenticated API never binds publicly.
 //! - **HTTP Controls ([`security`]):** Enforces strict CORS origin allowlisting (never `*`),
 //!   security headers, validated `X-Request-Id` propagation, body size limits, request
 //!   timeouts, and bounded in-flight concurrency.
+//! - **Audit & Evidence Integrity:** Preserves `inv-local-operator` attribution, database
+//!   foreign keys, immutable audit events, custody ledgers, and SHA-256 checksums.
 //! - **Non-Leaking Envelopes ([`error`]):** Returns canonical `{ success, data, request_id }`
 //!   and `{ success, error_code, message, request_id }` envelopes without database paths,
 //!   credentials, or stack traces.
 
-pub mod auth;
 pub mod dto;
 pub mod error;
-pub mod oidc;
 pub mod openapi;
 pub mod routes;
 pub mod security;
 pub mod state;
 
-pub use auth::{AuthProvider, ProductionUnconfiguredAuthProvider};
 pub use dto::{
     CaseResponseDto, CorrelationHistoryDto, CreateCaseRequestDto, DeepCapabilityItemDto,
     DeepConnectorCapabilitiesDto, DeepInvestigationExecutionResponseDto, FindingResponseDto,
@@ -35,17 +32,11 @@ pub use dto::{
     IntelRelationshipDetailDto, IntelRelationshipDto, IntelSignalDto,
     InvestigationDetailResponseDto, InvestigationExecutionResponseDto, InvestigationResponseDto,
     InvestigatorDecisionDto, ListEntitiesQueryDto, ListRelationshipsQueryDto,
-    ReviewRelationshipRequestDto, RunCorrelationResponseDto, SessionIdentityResponseDto,
-    StartDeepInvestigationRequestDto, StartInvestigationRequestDto, UnifiedTimelineEventDto,
-    UnifiedTimelineResponseDto,
+    ReviewRelationshipRequestDto, RunCorrelationResponseDto, StartDeepInvestigationRequestDto,
+    StartInvestigationRequestDto, UnifiedTimelineEventDto, UnifiedTimelineResponseDto,
 };
 pub use error::{
     error_envelope, ok_envelope, ApiError, ApiErrorResponse, ApiSuccessResponse, RequestId,
-};
-pub use oidc::{
-    grant_case_membership_audited, provision_oidc_mapping_audited,
-    update_investigator_role_audited, BoundedJwksCache, HttpJwksSource, JwksSource,
-    OidcJwtAuthenticator,
 };
 pub use openapi::build_openapi_spec;
 pub use routes::build_router;
@@ -53,7 +44,7 @@ pub use security::{
     ApiSecurityConfig, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT_REQUESTS,
     DEFAULT_REQUEST_TIMEOUT,
 };
-pub use state::ApiState;
+pub use state::{ApiState, LOCAL_OPERATOR_ID};
 
 use anviksha_core::{CrateDescriptor, CrateStage};
 
@@ -102,15 +93,12 @@ mod tests {
     };
     use anviksha_engine::{InvestigationEngine, OutboundNetworkPolicy};
     use anviksha_evidence::EvidenceVault;
-    use anviksha_security::{
-        AccessContext, AuthenticatedActor, AuthenticationOutcome, PolicyEngine, RequestOrigin,
-    };
+    use anviksha_security::{PolicyEngine, RequestOrigin};
     use anviksha_storage::{
-        CaseRepository, DatabasePool, InvestigatorRepository, StoragePoolConfig,
+        AuditRepository, CaseRepository, DatabasePool, InvestigatorRepository, StoragePoolConfig,
     };
 
     use super::*;
-    use crate::auth::TestPrincipalAuthProvider;
 
     static NEXT_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -387,55 +375,7 @@ mod tests {
             OutboundNetworkPolicy::public_internet_standard(),
         ));
 
-        let mut auth = TestPrincipalAuthProvider::new();
-        auth.insert_token(
-            "tok-lead-a",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_lead),
-                AuthenticationOutcome::Authenticated,
-                vec![
-                    CaseId::new("case-a").expect("ca"),
-                    CaseId::new("case-new").expect("cn"),
-                ],
-                RequestOrigin::Api,
-                ts("2026-12-12T10:00:00Z"),
-            ),
-        );
-        auth.insert_token(
-            "tok-analyst-a",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_a),
-                AuthenticationOutcome::Authenticated,
-                vec![
-                    CaseId::new("case-a").expect("ca"),
-                    CaseId::new("case-new").expect("cn"),
-                ],
-                RequestOrigin::Api,
-                ts("2026-12-12T10:00:00Z"),
-            ),
-        );
-        auth.insert_token(
-            "tok-analyst-b",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_b),
-                AuthenticationOutcome::Authenticated,
-                vec![CaseId::new("case-b").expect("cb")],
-                RequestOrigin::Api,
-                ts("2026-12-12T10:00:00Z"),
-            ),
-        );
-        auth.insert_token(
-            "tok-auditor-a",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_aud),
-                AuthenticationOutcome::Authenticated,
-                vec![CaseId::new("case-a").expect("ca")],
-                RequestOrigin::Api,
-                ts("2026-12-12T10:00:00Z"),
-            ),
-        );
-
-        let state = ApiState::new(pool.clone(), engine, sec_cfg).with_auth_provider(Arc::new(auth));
+        let state = ApiState::new(pool.clone(), engine, sec_cfg);
         let router = build_router(state);
         (env, pool, router)
     }
@@ -497,9 +437,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_and_production_unconfigured_authentication_fail_closed() {
-        // 1. ProductionUnconfiguredAuthProvider must deny even with a Bearer header.
-        let env = TempApiEnv::new("prod-fail-closed");
+    async fn unauthenticated_case_creation_retrieval_and_audit_integrity() {
+        let env = TempApiEnv::new("no-auth-fresh");
         let vault_cfg =
             EvidenceStorageConfig::new(env.vault_dir.to_string_lossy().as_ref(), 1024 * 1024)
                 .expect("v");
@@ -520,51 +459,32 @@ mod tests {
             PolicyEngine::new(AppEnvironment::Production),
             OutboundNetworkPolicy::public_internet_strict(),
         ));
-        let prod_app = build_router(ApiState::new(
-            pool,
+        let app = build_router(ApiState::new(
+            pool.clone(),
             engine,
             ApiSecurityConfig::production_default(),
         ));
 
-        let req = Request::builder()
-            .uri("/api/v1/cases/case-a")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
+        // Removed `/api/v1/auth/session` endpoint returns 404 UNSUPPORTED_ENDPOINT.
+        let auth_sess_req = Request::builder()
+            .uri("/api/v1/auth/session")
             .body(Body::empty())
             .expect("req");
-        let (st, _h, body) = read_json_body(prod_app.oneshot(req).await.expect("resp")).await;
-        assert_eq!(st, StatusCode::UNAUTHORIZED);
-        assert_eq!(body["error_code"], "UNAUTHENTICATED");
+        let (st_auth, _, j_auth) =
+            read_json_body(app.clone().oneshot(auth_sess_req).await.expect("resp")).await;
+        assert_eq!(st_auth, StatusCode::NOT_FOUND);
+        assert_eq!(j_auth["error_code"], "UNSUPPORTED_ENDPOINT");
 
-        // 2. TestPrincipalAuthProvider denies missing/bad tokens cleanly.
-        let (_e2, _p2, test_app) =
-            setup_test_api("bad-auth", ApiSecurityConfig::production_default()).await;
-        let req_no_auth = Request::builder()
-            .uri("/api/v1/cases")
-            .body(Body::empty())
-            .expect("req");
-        let (st2, _h2, b2) =
-            read_json_body(test_app.oneshot(req_no_auth).await.expect("resp")).await;
-        assert_eq!(st2, StatusCode::UNAUTHORIZED);
-        assert_eq!(b2["success"], false);
-        assert_eq!(b2["error_code"], "UNAUTHENTICATED");
-    }
-
-    #[tokio::test]
-    async fn case_creation_retrieval_rbac_and_cross_case_denial() {
-        let (_env, _pool, app) =
-            setup_test_api("cases-rbac", ApiSecurityConfig::production_default()).await;
-
-        // Lead Investigator creates a case without supplying lead_investigator; actor identity is bound.
+        // Creating a case on a brand-new database without authentication seeds `inv-local-operator` cleanly.
         let create_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases")
-            .header(header::AUTHORIZATION, "Bearer tok-lead-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
                     "id": "case-new",
                     "case_code": "CASE-NEW-1",
-                    "title": "New Investigation"
+                    "title": "Unauthenticated Workstation Investigation"
                 })
                 .to_string(),
             ))
@@ -573,65 +493,33 @@ mod tests {
             read_json_body(app.clone().oneshot(create_req).await.expect("resp")).await;
         assert_eq!(st, StatusCode::CREATED);
         assert_eq!(created["data"]["id"], "case-new");
-        assert_eq!(created["data"]["lead_investigator_id"], "inv-lead");
+        assert_eq!(created["data"]["lead_investigator_id"], LOCAL_OPERATOR_ID);
 
-        // Analyst cannot create cases (403 FORBIDDEN).
-        let ana_create = Request::builder()
-            .method(Method::POST)
+        // `GET /api/v1/cases` lists the case without auth headers.
+        let list_req = Request::builder()
             .uri("/api/v1/cases")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({ "id": "case-ana", "case_code": "ANA-1", "title": "Denied" }).to_string(),
-            ))
-            .expect("req");
-        let (st_ana, _, j_ana) =
-            read_json_body(app.clone().oneshot(ana_create).await.expect("resp")).await;
-        assert_eq!(st_ana, StatusCode::FORBIDDEN);
-        assert_eq!(j_ana["error_code"], "FORBIDDEN");
-
-        // Auditor cannot create cases (403 FORBIDDEN).
-        let aud_create = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/cases")
-            .header(header::AUTHORIZATION, "Bearer tok-auditor-a")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({ "id": "case-aud", "case_code": "AUD-1", "title": "Denied" }).to_string(),
-            ))
-            .expect("req");
-        let (st_aud, _, j_aud) =
-            read_json_body(app.clone().oneshot(aud_create).await.expect("resp")).await;
-        assert_eq!(st_aud, StatusCode::FORBIDDEN);
-        assert_eq!(j_aud["error_code"], "FORBIDDEN");
-
-        // Analyst B cannot access Case A (403 FORBIDDEN).
-        let cross_get = Request::builder()
-            .uri("/api/v1/cases/case-a")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-b")
-            .body(Body::empty())
-            .expect("req");
-        let (st_cross, _, _) =
-            read_json_body(app.clone().oneshot(cross_get).await.expect("resp")).await;
-        assert_eq!(st_cross, StatusCode::FORBIDDEN);
-
-        // `GET /api/v1/cases` filters strictly to authorized cases for Analyst B (`case-b` only).
-        let list_b = Request::builder()
-            .uri("/api/v1/cases")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-b")
             .body(Body::empty())
             .expect("req");
         let (st_list, _, j_list) =
-            read_json_body(app.clone().oneshot(list_b).await.expect("resp")).await;
+            read_json_body(app.clone().oneshot(list_req).await.expect("resp")).await;
         assert_eq!(st_list, StatusCode::OK);
         let arr = j_list["data"].as_array().expect("cases array");
         assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["id"], "case-b");
+        assert_eq!(arr[0]["id"], "case-new");
 
-        // Missing investigation ID inside authorized Case A returns 404 clarifying API vs OSINT NOT_FOUND.
+        // `GET /api/v1/cases/case-new` succeeds without auth headers.
+        let get_req = Request::builder()
+            .uri("/api/v1/cases/case-new")
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(get_req).await.expect("resp").status(),
+            StatusCode::OK
+        );
+
+        // Missing investigation ID returns 404 clarifying API vs OSINT NOT_FOUND.
         let missing_inv = Request::builder()
-            .uri("/api/v1/cases/case-a/investigations/missing-inv")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
+            .uri("/api/v1/cases/case-new/investigations/missing-inv")
             .body(Body::empty())
             .expect("req");
         let (st_404, _, j_404) =
@@ -646,14 +534,13 @@ mod tests {
 
     #[tokio::test]
     async fn investigation_execution_findings_reports_and_redaction() {
-        let (_env, _pool, app) =
+        let (_env, pool, app) =
             setup_test_api("inv-flow", ApiSecurityConfig::production_default()).await;
 
         // Invalid input kind rejected cleanly with 400.
         let bad_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -670,11 +557,10 @@ mod tests {
         assert_eq!(st_bad, StatusCode::BAD_REQUEST);
         assert_eq!(j_bad["error_code"], "INVALID_INPUT_KIND");
 
-        // Start valid investigation against mock connector.
+        // Start valid investigation against mock connector without authentication.
         let run_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -698,6 +584,12 @@ mod tests {
         assert!(!run_str.contains("secret_leak_tok"));
         assert!(!run_str.contains("user.secret@corp.example"));
 
+        // Verify audit trail still persisted cleanly for the unauthenticated investigation.
+        let case_audits = AuditRepository::list_by_case(&pool, &CaseId::new("case-a").unwrap())
+            .await
+            .expect("audits");
+        assert!(!case_audits.is_empty());
+
         // Verify StartInvestigationRequestDto Debug also redacts input_value.
         let dto = StartInvestigationRequestDto {
             investigation_id: "i1".to_owned(),
@@ -711,7 +603,6 @@ mod tests {
         // Retrieve via GET findings and verify OBSERVED + NOT_FOUND distinction.
         let get_f = Request::builder()
             .uri("/api/v1/cases/case-a/findings")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
             .body(Body::empty())
             .expect("req");
         let (st_f, _, j_f) = read_json_body(app.clone().oneshot(get_f).await.expect("resp")).await;
@@ -724,7 +615,6 @@ mod tests {
         let gen_rep = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/reports")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -743,22 +633,11 @@ mod tests {
 
         let get_rep = Request::builder()
             .uri("/api/v1/cases/case-a/reports/rep-1")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
             .body(Body::empty())
             .expect("req");
-        let (st_gr, _, j_gr) =
-            read_json_body(app.clone().oneshot(get_rep).await.expect("resp")).await;
+        let (st_gr, _, j_gr) = read_json_body(app.oneshot(get_rep).await.expect("resp")).await;
         assert_eq!(st_gr, StatusCode::OK);
         assert_eq!(j_gr["data"]["sha256"], j_rep["data"]["sha256"]);
-
-        // Cross-case report access denied for Analyst B.
-        let cross_rep = Request::builder()
-            .uri("/api/v1/cases/case-a/reports/rep-1")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-b")
-            .body(Body::empty())
-            .expect("req");
-        let (st_cr, _, _) = read_json_body(app.oneshot(cross_rep).await.expect("resp")).await;
-        assert_eq!(st_cr, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -820,7 +699,6 @@ mod tests {
         let big_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases")
-            .header(header::AUTHORIZATION, "Bearer tok-lead-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({ "id": "case-big", "case_code": "BIG", "title": big_title }).to_string(),
@@ -835,7 +713,6 @@ mod tests {
         let bad_json_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases")
-            .header(header::AUTHORIZATION, "Bearer tok-lead-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from("{invalid_json"))
             .expect("req");
@@ -858,7 +735,6 @@ mod tests {
         pool.close().await;
         let db_fail_req = Request::builder()
             .uri("/api/v1/cases/case-a")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
             .body(Body::empty())
             .expect("req");
         let (st_err, _, j_err) =
@@ -868,457 +744,8 @@ mod tests {
         assert!(!j_err.to_string().contains("api_test.db"));
     }
 
-    struct EphemeralEdKey {
-        kid: String,
-        pkcs8: Vec<u8>,
-        jwk: jsonwebtoken::jwk::Jwk,
-    }
-
-    impl EphemeralEdKey {
-        fn generate(kid: &str) -> Self {
-            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-            use base64::Engine;
-            use jsonwebtoken::jwk::{
-                AlgorithmParameters, CommonParameters, EllipticCurve, Jwk, KeyAlgorithm,
-                OctetKeyPairParameters, OctetKeyPairType, PublicKeyUse,
-            };
-            use ring::signature::{Ed25519KeyPair, KeyPair};
-
-            let rng = ring::rand::SystemRandom::new();
-            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("pkcs8");
-            let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("kp");
-            let x = URL_SAFE_NO_PAD.encode(pair.public_key().as_ref());
-
-            let jwk = Jwk {
-                common: CommonParameters {
-                    public_key_use: Some(PublicKeyUse::Signature),
-                    key_operations: None,
-                    key_algorithm: Some(KeyAlgorithm::EdDSA),
-                    key_id: Some(kid.to_owned()),
-                    x509_url: None,
-                    x509_chain: None,
-                    x509_sha1_fingerprint: None,
-                    x509_sha256_fingerprint: None,
-                },
-                algorithm: AlgorithmParameters::OctetKeyPair(OctetKeyPairParameters {
-                    key_type: OctetKeyPairType::OctetKeyPair,
-                    curve: EllipticCurve::Ed25519,
-                    x,
-                }),
-            };
-
-            Self {
-                kid: kid.to_owned(),
-                pkcs8: pkcs8.as_ref().to_vec(),
-                jwk,
-            }
-        }
-
-        fn sign(&self, claims: &Value) -> String {
-            let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
-            header.kid = Some(self.kid.clone());
-            let enc = jsonwebtoken::EncodingKey::from_ed_der(&self.pkcs8);
-            jsonwebtoken::encode(&header, claims, &enc).expect("sign jwt")
-        }
-    }
-
-    struct MockJwksSource {
-        state: tokio::sync::RwLock<Result<jsonwebtoken::jwk::JwkSet, ApiError>>,
-    }
-
-    impl MockJwksSource {
-        fn with_keys(keys: Vec<jsonwebtoken::jwk::Jwk>) -> Self {
-            Self {
-                state: tokio::sync::RwLock::new(Ok(jsonwebtoken::jwk::JwkSet { keys })),
-            }
-        }
-
-        async fn set_keys(&self, keys: Vec<jsonwebtoken::jwk::Jwk>) {
-            *self.state.write().await = Ok(jsonwebtoken::jwk::JwkSet { keys });
-        }
-
-        async fn set_unavailable(&self) {
-            *self.state.write().await = Err(ApiError::Unauthenticated {
-                message: "identity provider JWKS endpoint is unavailable",
-            });
-        }
-    }
-
-    #[async_trait]
-    impl JwksSource for MockJwksSource {
-        async fn fetch_jwks(&self) -> Result<jsonwebtoken::jwk::JwkSet, ApiError> {
-            self.state.read().await.clone()
-        }
-    }
-
-    fn unix_now_secs() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("after epoch")
-            .as_secs()
-    }
-
     #[tokio::test]
-    async fn oidc_jwt_authentication_validation_rotation_and_db_isolation() {
-        use anviksha_config::{OidcConfig, OidcConfigSpec, OidcSigningAlgorithm};
-        use anviksha_security::ExternalIdentityClaim;
-        use anviksha_storage::{
-            AuditRepository, CaseMembershipRepository, IdentityMappingRepository,
-        };
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine;
-
-        let env = TempApiEnv::new("oidc-e2e");
-        let vault_cfg =
-            EvidenceStorageConfig::new(env.vault_dir.to_string_lossy().as_ref(), 1024 * 1024)
-                .expect("vault cfg");
-        let vault = EvidenceVault::new(&vault_cfg).expect("vault");
-        let db_cfg = DatabaseConfig::from_url(&env.db_url, None).expect("db cfg");
-        let pool = DatabasePool::connect(
-            &db_cfg,
-            false,
-            StoragePoolConfig::for_backend(DatabaseBackend::Sqlite),
-        )
-        .await
-        .expect("pool");
-        pool.migrate().await.expect("migrate");
-
-        let created = ts("2026-12-01T00:00:00Z");
-        let inv_analyst = InvestigatorIdentity::new(
-            InvestigatorId::new("inv-oidc-a").expect("id"),
-            "oidc_analyst",
-            None,
-            InvestigatorRole::Analyst,
-            true,
-        )
-        .expect("inv");
-        let inv_disabled = InvestigatorIdentity::new(
-            InvestigatorId::new("inv-oidc-off").expect("id"),
-            "oidc_disabled",
-            None,
-            InvestigatorRole::LeadInvestigator,
-            false,
-        )
-        .expect("inv disabled");
-        InvestigatorRepository::create(&pool, &inv_analyst, created)
-            .await
-            .expect("create analyst");
-        InvestigatorRepository::create(&pool, &inv_disabled, created)
-            .await
-            .expect("create disabled");
-
-        let case_a = CaseIdentity::new(
-            CaseId::new("case-oidc-a").expect("id"),
-            "OIDC-A",
-            "OIDC Case A",
-            inv_analyst.id().clone(),
-            CaseStatus::Open,
-            created,
-        )
-        .expect("ca");
-        let case_b = CaseIdentity::new(
-            CaseId::new("case-oidc-b").expect("id"),
-            "OIDC-B",
-            "OIDC Case B",
-            inv_analyst.id().clone(),
-            CaseStatus::Open,
-            created,
-        )
-        .expect("cb");
-        CaseRepository::create(&pool, &case_a)
-            .await
-            .expect("ins ca");
-        CaseRepository::create(&pool, &case_b)
-            .await
-            .expect("ins cb");
-
-        // Bind external `(issuer, sub)` ONLY for `inv_analyst` on `case_a`, plus `inv_disabled`.
-        let issuer = "https://idp.anviksha.example";
-        let claim_analyst = ExternalIdentityClaim::try_new(issuer, "sub-alice").expect("c1");
-        let claim_disabled = ExternalIdentityClaim::try_new(issuer, "sub-disabled").expect("c2");
-        IdentityMappingRepository::bind(&pool, &claim_analyst, inv_analyst.id(), created)
-            .await
-            .expect("bind analyst");
-        IdentityMappingRepository::bind(&pool, &claim_disabled, inv_disabled.id(), created)
-            .await
-            .expect("bind disabled");
-        CaseMembershipRepository::grant(&pool, case_a.id(), inv_analyst.id(), created)
-            .await
-            .expect("grant case a");
-
-        let key1 = EphemeralEdKey::generate("kid-v1");
-        let key2 = EphemeralEdKey::generate("kid-v2");
-        let rogue_key = EphemeralEdKey::generate("kid-v1");
-        let jwks_source = Arc::new(MockJwksSource::with_keys(vec![key1.jwk.clone()]));
-
-        let oidc_cfg = OidcConfig::try_new(
-            OidcConfigSpec {
-                issuer_url: issuer.to_owned(),
-                audience: "anviksha-api".to_owned(),
-                jwks_url: "https://idp.anviksha.example/jwks.json".to_owned(),
-                discovery_url: None,
-                allowed_algorithms: vec![OidcSigningAlgorithm::EdDsa, OidcSigningAlgorithm::Rs256],
-                clock_skew_secs: 30,
-                jwks_cache_ttl_secs: 300,
-                jwks_max_keys: 16,
-                jwks_min_refresh_secs: 5,
-            },
-            AppEnvironment::Production,
-        )
-        .expect("valid oidc config");
-
-        let oidc_auth = Arc::new(OidcJwtAuthenticator::new(
-            pool.clone(),
-            oidc_cfg,
-            jwks_source.clone(),
-        ));
-        let engine = Arc::new(InvestigationEngine::new(
-            pool.clone(),
-            vault,
-            Arc::new(ConnectorRegistry::new()),
-            PolicyEngine::new(AppEnvironment::Production),
-            OutboundNetworkPolicy::public_internet_strict(),
-        ));
-        let app = build_router(
-            ApiState::new(
-                pool.clone(),
-                engine,
-                ApiSecurityConfig::production_default(),
-            )
-            .with_auth_provider(oidc_auth.clone()),
-        );
-
-        let now = unix_now_secs();
-        let valid_claims = json!({
-            "iss": issuer,
-            "sub": "sub-alice",
-            "aud": "anviksha-api",
-            "exp": now + 300,
-            "nbf": now.saturating_sub(10),
-            "role": "ADMIN", // Untrusted JWT role claim MUST be ignored!
-        });
-        let valid_jwt = key1.sign(&valid_claims);
-
-        // 1. Public health stays reachable without token; missing token on protected route returns 401.
-        let health = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/health")
-                    .body(Body::empty())
-                    .expect("r"),
-            )
-            .await
-            .expect("resp");
-        assert_eq!(health.status(), StatusCode::OK);
-        let no_auth = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/cases/case-oidc-a")
-                    .body(Body::empty())
-                    .expect("r"),
-            )
-            .await
-            .expect("resp");
-        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
-
-        // 2. Valid JWT accesses Case A (`200 OK`).
-        let ok_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/cases/case-oidc-a")
-                    .header(header::AUTHORIZATION, format!("Bearer {valid_jwt}"))
-                    .body(Body::empty())
-                    .expect("r"),
-            )
-            .await
-            .expect("resp");
-        assert_eq!(ok_resp.status(), StatusCode::OK);
-
-        // 2b. Trusted `/api/v1/auth/session` returns DB-resolved role (`Analyst`) and cases (`case-oidc-a`), ignoring JWT `"role": "ADMIN"`.
-        let session_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/auth/session")
-                    .header(header::AUTHORIZATION, format!("Bearer {valid_jwt}"))
-                    .body(Body::empty())
-                    .expect("r"),
-            )
-            .await
-            .expect("resp");
-        let (sess_st, _, sess_body) = read_json_body(session_resp).await;
-        assert_eq!(sess_st, StatusCode::OK);
-        assert_eq!(sess_body["data"]["investigator_id"], "inv-oidc-a");
-        assert_eq!(sess_body["data"]["role"], "ANALYST");
-        assert_eq!(
-            sess_body["data"]["authorized_case_ids"],
-            json!(["case-oidc-a"])
-        );
-
-        // 3. DB Case Isolation: same token DENIED (`403 FORBIDDEN`) on unassigned Case B.
-        let cross_case = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/cases/case-oidc-b")
-                    .header(header::AUTHORIZATION, format!("Bearer {valid_jwt}"))
-                    .body(Body::empty())
-                    .expect("r"),
-            )
-            .await
-            .expect("resp");
-        assert_eq!(cross_case.status(), StatusCode::FORBIDDEN);
-
-        // 4. DB Role Enforcement: token claimed `"role": "ADMIN"`, DB says Analyst -> CaseCreate denied (`403`).
-        let escalation_attempt = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/v1/cases")
-                    .header(header::AUTHORIZATION, format!("Bearer {valid_jwt}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({ "id": "case-esc", "case_code": "ESC", "title": "Esc" }).to_string(),
-                    ))
-                    .expect("r"),
-            )
-            .await
-            .expect("resp");
-        assert_eq!(escalation_attempt.status(), StatusCode::FORBIDDEN);
-
-        // 5. Invalid signature, expired, future nbf, wrong iss, wrong aud, missing sub, unsupported HS256, `none` alg, unknown kid.
-        let bad_cases = vec![
-            rogue_key.sign(&valid_claims), // invalid sig
-            key1.sign(&json!({ "iss": issuer, "sub": "sub-alice", "aud": "anviksha-api", "exp": now.saturating_sub(120) })), // expired
-            key1.sign(&json!({ "iss": issuer, "sub": "sub-alice", "aud": "anviksha-api", "exp": now + 600, "nbf": now + 300 })), // not yet valid
-            key1.sign(&json!({ "iss": "https://other-idp.example", "sub": "sub-alice", "aud": "anviksha-api", "exp": now + 300 })), // wrong iss (cross-issuer!)
-            key1.sign(&json!({ "iss": issuer, "sub": "sub-alice", "aud": "wrong-aud", "exp": now + 300 })), // wrong aud
-            key1.sign(&json!({ "iss": issuer, "sub": "sub-alice", "aud": "anviksha-cli-test", "nonce": "n1", "exp": now + 300 })), // OIDC ID token misused as API bearer token!
-            key1.sign(&json!({ "iss": issuer, "aud": "anviksha-api", "exp": now + 300 })), // missing sub
-            key1.sign(&json!({ "iss": issuer, "sub": "sub-unmapped", "aud": "anviksha-api", "exp": now + 300 })), // unmapped investigator
-            key1.sign(&json!({ "iss": issuer, "sub": "sub-disabled", "aud": "anviksha-api", "exp": now + 300 })), // disabled investigator
-            key2.sign(&valid_claims), // unknown kid-v2 before rotation
-            jsonwebtoken::encode(
-                &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-                &valid_claims,
-                &jsonwebtoken::EncodingKey::from_secret(b"weak-sym-secret"),
-            )
-            .expect("hs256"),
-            format!(
-                "{}.{}.",
-                URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#),
-                URL_SAFE_NO_PAD.encode(valid_claims.to_string())
-            ),
-        ];
-
-        for bad_jwt in &bad_cases {
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/api/v1/cases/case-oidc-a")
-                        .header(header::AUTHORIZATION, format!("Bearer {bad_jwt}"))
-                        .body(Body::empty())
-                        .expect("r"),
-                )
-                .await
-                .expect("resp");
-            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-            let (_, _, body) = read_json_body(resp).await;
-            assert!(!body.to_string().contains(bad_jwt));
-        }
-
-        // 6. JWKS Rotation: rotate to key2, reset refresh throttle, verify key2 token succeeds (`200 OK`).
-        jwks_source.set_keys(vec![key2.jwk.clone()]).await;
-        oidc_auth.reset_jwks_throttle_for_test().await;
-        let rotated_jwt = key2.sign(&valid_claims);
-        let rotated_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/cases/case-oidc-a")
-                    .header(header::AUTHORIZATION, format!("Bearer {rotated_jwt}"))
-                    .body(Body::empty())
-                    .expect("r"),
-            )
-            .await
-            .expect("resp");
-        assert_eq!(rotated_resp.status(), StatusCode::OK);
-
-        // 7. Reject `jku` header injection even when signed by a rogue key.
-        let mut jku_hdr = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
-        jku_hdr.kid = Some("kid-v2".to_owned());
-        jku_hdr.jku = Some("https://evil.example/jwks.json".to_owned());
-        let jku_jwt = jsonwebtoken::encode(
-            &jku_hdr,
-            &valid_claims,
-            &jsonwebtoken::EncodingKey::from_ed_der(&key2.pkcs8),
-        )
-        .expect("jku jwt");
-        let jku_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/cases/case-oidc-a")
-                    .header(header::AUTHORIZATION, format!("Bearer {jku_jwt}"))
-                    .body(Body::empty())
-                    .expect("r"),
-            )
-            .await
-            .expect("resp");
-        assert_eq!(jku_resp.status(), StatusCode::UNAUTHORIZED);
-
-        // 8. Identity provider unavailable fails closed (`401 UNAUTHORIZED`).
-        let key3 = EphemeralEdKey::generate("kid-v3");
-        let uncached_jwt = key3.sign(&valid_claims);
-        jwks_source.set_unavailable().await;
-        oidc_auth.reset_jwks_throttle_for_test().await;
-        let unavail_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/cases/case-oidc-a")
-                    .header(header::AUTHORIZATION, format!("Bearer {uncached_jwt}"))
-                    .body(Body::empty())
-                    .expect("r"),
-            )
-            .await
-            .expect("resp");
-        assert_eq!(unavail_resp.status(), StatusCode::UNAUTHORIZED);
-
-        let mut audits = Vec::new();
-        let mut seq = 1usize;
-        while let Ok(ev) = AuditRepository::get_by_id(
-            &pool,
-            &anviksha_security::AuditEventId::new(format!("auth-ev-{seq}")).expect("ev id"),
-        )
-        .await
-        {
-            audits.push(ev);
-            seq += 1;
-        }
-        assert!(!audits.is_empty());
-        assert!(audits
-            .iter()
-            .any(|a| a.action() == anviksha_security::AuditAction::AuthenticationSucceeded));
-        assert!(audits
-            .iter()
-            .any(|a| a.action() == anviksha_security::AuditAction::AuthenticationFailed));
-        assert!(audits
-            .iter()
-            .any(|a| a.action()
-                == anviksha_security::AuditAction::AuthenticationDeniedDisabledOrUnknown));
-        let audit_dbg = format!("{audits:?}");
-        assert!(!audit_dbg.contains("Bearer "));
-        assert!(!audit_dbg.contains("sub-alice"));
-    }
-
-    #[tokio::test]
-    async fn bluesky_deep_investigations_api_route_rbac_validation_and_evidence() {
+    async fn bluesky_deep_investigations_api_route_validation_and_evidence() {
         // 1. Spawn local deterministic Bluesky XRPC mock server.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1466,58 +893,15 @@ mod tests {
             OutboundNetworkPolicy::public_internet_standard(),
         ));
 
-        let mut auth = TestPrincipalAuthProvider::new();
-        auth.insert_token(
-            "tok-a",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_a),
-                AuthenticationOutcome::Authenticated,
-                vec![CaseId::new("case-a").expect("ca")],
-                RequestOrigin::Api,
-                c_ts,
-            ),
-        );
-        auth.insert_token(
-            "tok-b",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_b),
-                AuthenticationOutcome::Authenticated,
-                vec![CaseId::new("case-b").expect("cb")],
-                RequestOrigin::Api,
-                c_ts,
-            ),
-        );
-        auth.insert_token(
-            "tok-aud",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_aud),
-                AuthenticationOutcome::Authenticated,
-                vec![CaseId::new("case-a").expect("ca")],
-                RequestOrigin::Api,
-                c_ts,
-            ),
-        );
+        let app = build_router(ApiState::new(pool, engine, sec_cfg));
 
-        let app =
-            build_router(ApiState::new(pool, engine, sec_cfg).with_auth_provider(Arc::new(auth)));
-
-        // 1. Capabilities endpoint requires auth, then returns bluesky-public descriptors.
-        let cap_unauth = Request::builder()
+        // 1. Capabilities endpoint returns bluesky-public descriptors without authentication.
+        let cap_req = Request::builder()
             .uri("/api/v1/deep-investigations/capabilities")
-            .body(Body::empty())
-            .expect("req");
-        assert_eq!(
-            app.clone().oneshot(cap_unauth).await.expect("r").status(),
-            StatusCode::UNAUTHORIZED
-        );
-
-        let cap_auth = Request::builder()
-            .uri("/api/v1/deep-investigations/capabilities")
-            .header(header::AUTHORIZATION, "Bearer tok-a")
             .body(Body::empty())
             .expect("req");
         let (st_cap, _, j_cap) =
-            read_json_body(app.clone().oneshot(cap_auth).await.expect("resp")).await;
+            read_json_body(app.clone().oneshot(cap_req).await.expect("resp")).await;
         assert_eq!(st_cap, StatusCode::OK);
         assert_eq!(j_cap["data"][0]["connector_id"], "bluesky-public");
 
@@ -1525,7 +909,6 @@ mod tests {
         let legacy_deep = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -1542,52 +925,10 @@ mod tests {
         assert_eq!(st_leg, StatusCode::BAD_REQUEST);
         assert_eq!(j_leg["error_code"], "DEEP_SEARCH_ROUTE_REQUIRED");
 
-        // 3. RBAC & case isolation enforced on POST /deep-investigations (Auditor & Analyst B denied).
-        let post_aud = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/cases/case-a/deep-investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-aud")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({
-                    "investigation_id": "inv-aud-deny",
-                    "capability": "public_comment_collection",
-                    "input_kind": "post_url",
-                    "input_value": "https://bsky.app/profile/apibsky.bsky.social/post/3k2apipost"
-                })
-                .to_string(),
-            ))
-            .expect("req");
-        assert_eq!(
-            app.clone().oneshot(post_aud).await.expect("r").status(),
-            StatusCode::FORBIDDEN
-        );
-
-        let post_cross = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/cases/case-a/deep-investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-b")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({
-                    "investigation_id": "inv-cross-deny",
-                    "capability": "public_engagement_collection",
-                    "input_kind": "post_url",
-                    "input_value": "https://bsky.app/profile/apibsky.bsky.social/post/3k2apipost"
-                })
-                .to_string(),
-            ))
-            .expect("req");
-        assert_eq!(
-            app.clone().oneshot(post_cross).await.expect("r").status(),
-            StatusCode::FORBIDDEN
-        );
-
-        // 4. Valid authenticated Deep Search execution collects Bluesky post, comments, & engagement with SHA-256 evidence.
+        // 3. Valid Deep Search execution collects Bluesky post, comments, & engagement with SHA-256 evidence without login.
         let ok_deep = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/deep-investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-a")
             .header(header::CONTENT_TYPE, "application/json")
             .header("x-request-id", "req-bsky-deep-1")
             .body(Body::from(
@@ -1611,11 +952,10 @@ mod tests {
         assert_eq!(f0["origin_classification"], "PUBLIC_OSINT");
         assert_eq!(f0["evidence_sha256"].as_str().expect("sha").len(), 64);
 
-        // 5. Invalid capability rejected cleanly with 400.
+        // 4. Invalid capability rejected cleanly with 400.
         let bad_cap = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/deep-investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -1749,24 +1089,11 @@ mod tests {
             PolicyEngine::new(sec_cfg.environment),
             OutboundNetworkPolicy::public_internet_standard(),
         ));
-        let mut auth = TestPrincipalAuthProvider::new();
-        auth.insert_token(
-            "tok-diag",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_a),
-                AuthenticationOutcome::Authenticated,
-                vec![CaseId::new("case-a").expect("ca")],
-                RequestOrigin::Api,
-                c_ts,
-            ),
-        );
-        let app =
-            build_router(ApiState::new(pool, engine, sec_cfg).with_auth_provider(Arc::new(auth)));
+        let app = build_router(ApiState::new(pool, engine, sec_cfg));
 
         let partial_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/deep-investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-diag")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -1793,7 +1120,6 @@ mod tests {
 
         let cap_req = Request::builder()
             .uri("/api/v1/deep-investigations/capabilities")
-            .header(header::AUTHORIZATION, "Bearer tok-diag")
             .body(Body::empty())
             .expect("req");
         let (st_cap, _, j_cap) = read_json_body(app.oneshot(cap_req).await.expect("resp")).await;
@@ -1803,7 +1129,6 @@ mod tests {
         assert_eq!(diag["partial_collection_total"], 1);
         assert!(diag["request_success_total"].as_u64().expect("ok") >= 3);
         let serialized_cap = j_cap.to_string();
-        assert!(!serialized_cap.contains("tok-diag"));
         assert!(!serialized_cap.contains("diag.bsky.social"));
 
         bsky_handle.abort();
@@ -1921,34 +1246,11 @@ mod tests {
             PolicyEngine::new(sec_cfg.environment),
             OutboundNetworkPolicy::public_internet_standard(),
         ));
-        let mut auth = TestPrincipalAuthProvider::new();
-        auth.insert_token(
-            "tok-masto-a",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_a),
-                AuthenticationOutcome::Authenticated,
-                vec![CaseId::new("case-a").expect("ca")],
-                RequestOrigin::Api,
-                c_ts,
-            ),
-        );
-        auth.insert_token(
-            "tok-masto-b",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_b),
-                AuthenticationOutcome::Authenticated,
-                vec![CaseId::new("case-b").expect("cb")],
-                RequestOrigin::Api,
-                c_ts,
-            ),
-        );
-        let app =
-            build_router(ApiState::new(pool, engine, sec_cfg).with_auth_provider(Arc::new(auth)));
+        let app = build_router(ApiState::new(pool, engine, sec_cfg));
 
-        // 1. Capabilities endpoint lists `mastodon-public` and safe diagnostics.
+        // 1. Capabilities endpoint lists `mastodon-public` and safe diagnostics without auth.
         let cap_req = Request::builder()
             .uri("/api/v1/deep-investigations/capabilities")
-            .header(header::AUTHORIZATION, "Bearer tok-masto-a")
             .body(Body::empty())
             .expect("req");
         let (st_cap, _, j_cap) =
@@ -1957,32 +1259,10 @@ mod tests {
         assert_eq!(j_cap["data"][0]["connector_id"], "mastodon-public");
         assert_eq!(j_cap["data"][0]["diagnostics"]["status"], "ACTIVE");
 
-        // 2. Cross-case execution rejected (`403 Forbidden`).
-        let cross_req = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/cases/case-a/deep-investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-masto-b")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({
-                    "investigation_id": "inv-masto-cross",
-                    "capability": "public_comment_collection",
-                    "input_kind": "post_url",
-                    "input_value": "https://mastodon.example/@apimasto/444"
-                })
-                .to_string(),
-            ))
-            .expect("req");
-        assert_eq!(
-            app.clone().oneshot(cross_req).await.expect("r").status(),
-            StatusCode::FORBIDDEN
-        );
-
-        // 3. Valid Mastodon Deep Search succeeds with verified SHA-256 evidence.
+        // 2. Valid Mastodon Deep Search succeeds with verified SHA-256 evidence.
         let ok_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/deep-investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-masto-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -2127,36 +1407,12 @@ mod tests {
             anviksha_engine::OutboundNetworkPolicy::public_internet_standard(),
         ));
 
-        let mut auth = TestPrincipalAuthProvider::new();
-        auth.insert_token(
-            "tok-red-a",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_a),
-                AuthenticationOutcome::Authenticated,
-                vec![CaseId::new("case-a").expect("ca")],
-                RequestOrigin::Api,
-                c_ts,
-            ),
-        );
-        auth.insert_token(
-            "tok-red-b",
-            AccessContext::new(
-                AuthenticatedActor::from_identity(inv_b),
-                AuthenticationOutcome::Authenticated,
-                vec![CaseId::new("case-b").expect("cb")],
-                RequestOrigin::Api,
-                c_ts,
-            ),
-        );
-
-        let app =
-            build_router(ApiState::new(pool, engine, sec_cfg).with_auth_provider(Arc::new(auth)));
+        let app = build_router(ApiState::new(pool, engine, sec_cfg));
 
         // 1. Capabilities endpoint lists reddit-public with zero secrets leaked.
         let cap_req = Request::builder()
             .method(Method::GET)
             .uri("/api/v1/deep-investigations/capabilities")
-            .header(header::AUTHORIZATION, "Bearer tok-red-a")
             .body(Body::empty())
             .expect("req");
         let (st_cap, _, j_cap) =
@@ -2167,32 +1423,10 @@ mod tests {
         assert!(!j_cap_str.contains("api-red-cid-99"));
         assert!(!j_cap_str.contains("api-red-csec-99"));
 
-        // 2. Cross-case caller is denied cleanly (HTTP 403).
-        let cross_req = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/cases/case-a/deep-investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-red-b")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({
-                    "investigation_id": "inv-red-deny",
-                    "capability": "public_post_discovery",
-                    "input_kind": "profile_url",
-                    "input_value": "https://www.reddit.com/r/rust"
-                })
-                .to_string(),
-            ))
-            .expect("req");
-        assert_eq!(
-            app.clone().oneshot(cross_req).await.expect("r").status(),
-            StatusCode::FORBIDDEN
-        );
-
-        // 3. Valid Reddit post URL and subreddit URL deep investigations succeed with SHA-256.
+        // 2. Valid Reddit post URL and subreddit URL deep investigations succeed with SHA-256.
         let ok_post_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/deep-investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-red-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -2219,7 +1453,6 @@ mod tests {
         let ok_sub_req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/deep-investigations")
-            .header(header::AUTHORIZATION, "Bearer tok-red-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -2376,35 +1609,10 @@ mod tests {
                 .expect("create finding");
         }
 
-        // 1. Auditor CANNOT trigger correlation (403 Forbidden).
-        let aud_corr = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/cases/case-a/intel/correlate")
-            .header(header::AUTHORIZATION, "Bearer tok-auditor-a")
-            .body(Body::empty())
-            .expect("req");
-        assert_eq!(
-            app.clone().oneshot(aud_corr).await.expect("r").status(),
-            StatusCode::FORBIDDEN
-        );
-
-        // 2. Outsider (case-b) CANNOT access case-a entities or correlate (403 Forbidden).
-        let cross_ent = Request::builder()
-            .method(Method::GET)
-            .uri("/api/v1/cases/case-a/intel/entities")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-b")
-            .body(Body::empty())
-            .expect("req");
-        assert_eq!(
-            app.clone().oneshot(cross_ent).await.expect("r").status(),
-            StatusCode::FORBIDDEN
-        );
-
-        // 3. Analyst runs correlation -> 200 OK.
+        // 1. Run cross-platform correlation without authentication -> 200 OK.
         let run_corr = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/intel/correlate")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
             .body(Body::empty())
             .expect("req");
         let (st_corr, _, j_corr) =
@@ -2418,11 +1626,20 @@ mod tests {
                 >= 1
         );
 
-        // 4. Auditor CAN list relationships and entities (FindingView).
+        // 2. List entities and relationships without authentication -> 200 OK.
+        let list_ents = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/cases/case-a/intel/entities")
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(list_ents).await.expect("r").status(),
+            StatusCode::OK
+        );
+
         let list_rels = Request::builder()
             .method(Method::GET)
             .uri("/api/v1/cases/case-a/intel/relationships")
-            .header(header::AUTHORIZATION, "Bearer tok-auditor-a")
             .body(Body::empty())
             .expect("req");
         let (st_rels, _, j_rels) =
@@ -2434,35 +1651,12 @@ mod tests {
             .to_owned();
         let ver = j_rels["data"][0]["version"].as_u64().expect("ver");
 
-        // 5. Auditor CANNOT review relationship (403 Forbidden).
-        let aud_rev = Request::builder()
+        // 3. Reject relationship -> 200 OK; stale version returns 409 Conflict.
+        let rev_req = Request::builder()
             .method(Method::POST)
             .uri(format!(
                 "/api/v1/cases/case-a/intel/relationships/{rel_id}/review"
             ))
-            .header(header::AUTHORIZATION, "Bearer tok-auditor-a")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({
-                    "review_state": "ACCEPTED",
-                    "expected_version": ver,
-                    "reason": "Auditor attempt"
-                })
-                .to_string(),
-            ))
-            .expect("req");
-        assert_eq!(
-            app.clone().oneshot(aud_rev).await.expect("r").status(),
-            StatusCode::FORBIDDEN
-        );
-
-        // 6. Analyst rejects relationship -> 200 OK; stale version returns 409 Conflict.
-        let ana_rev = Request::builder()
-            .method(Method::POST)
-            .uri(format!(
-                "/api/v1/cases/case-a/intel/relationships/{rel_id}/review"
-            ))
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -2474,7 +1668,7 @@ mod tests {
             ))
             .expect("req");
         let (st_rev, _, j_rev) =
-            read_json_body(app.clone().oneshot(ana_rev).await.expect("r")).await;
+            read_json_body(app.clone().oneshot(rev_req).await.expect("r")).await;
         assert_eq!(st_rev, StatusCode::OK);
         assert_eq!(j_rev["data"]["review_state"], "REJECTED");
 
@@ -2483,7 +1677,6 @@ mod tests {
             .uri(format!(
                 "/api/v1/cases/case-a/intel/relationships/{rel_id}/review"
             ))
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -2499,11 +1692,10 @@ mod tests {
             StatusCode::CONFLICT
         );
 
-        // 7. Re-correlation preserves REJECTED, timeline & query & OpenAPI return 200 OK.
+        // 4. Re-correlation preserves REJECTED, timeline & query & OpenAPI return 200 OK (and no auth schemes).
         let rerun = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/cases/case-a/intel/correlate")
-            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
             .body(Body::empty())
             .expect("req");
         let (st_rerun, _, j_rerun) =
@@ -2519,7 +1711,6 @@ mod tests {
         let tl_req = Request::builder()
             .method(Method::GET)
             .uri("/api/v1/cases/case-a/timeline")
-            .header(header::AUTHORIZATION, "Bearer tok-auditor-a")
             .body(Body::empty())
             .expect("req");
         assert_eq!(
@@ -2530,7 +1721,6 @@ mod tests {
         let q_req = Request::builder()
             .method(Method::GET)
             .uri("/api/v1/cases/case-a/intel/query?kind=profiles_by_username&username=correl_user")
-            .header(header::AUTHORIZATION, "Bearer tok-auditor-a")
             .body(Body::empty())
             .expect("req");
         let (st_q, _, j_q) = read_json_body(app.clone().oneshot(q_req).await.expect("r")).await;
@@ -2546,5 +1736,7 @@ mod tests {
         assert_eq!(st_oa, StatusCode::OK);
         assert!(j_oa["data"]["paths"]["/api/v1/cases/{case_id}/intel/correlate"].is_object());
         assert!(j_oa["data"]["paths"]["/api/v1/cases/{case_id}/timeline"].is_object());
+        assert!(j_oa["data"]["components"]["securitySchemes"].is_null());
+        assert!(j_oa["data"]["paths"]["/api/v1/auth/session"].is_null());
     }
 }

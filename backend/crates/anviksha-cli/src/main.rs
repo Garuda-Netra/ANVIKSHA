@@ -2,13 +2,12 @@
 
 use std::io::Write;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::Parser;
 
 use anviksha_cli::{
     run_cli, ApiCliBackend, CliApiConfig, CliArgs, CliBackend, CliError, LiveTerminal,
-    OsKeyringTokenStore, UnconfiguredCliBackend,
+    UnconfiguredCliBackend,
 };
 
 fn write_stderr(line: &str) {
@@ -21,20 +20,15 @@ fn main() -> ExitCode {
     let mut term = LiveTerminal::detect();
 
     let api_backend: Option<ApiCliBackend> = match CliApiConfig::from_process_env() {
-        Ok(cfg) if cfg.api_base_url().is_some() => {
-            match ApiCliBackend::new(cfg, Arc::new(OsKeyringTokenStore::new())) {
-                Ok(b) => {
-                    let _ = b.load_stored_session();
-                    Some(b)
-                }
-                Err(err) => {
-                    write_stderr(&format!(
-                        "ANVIKSHA API client initialization warning: {err}"
-                    ));
-                    None
-                }
+        Ok(cfg) if cfg.api_base_url().is_some() => match ApiCliBackend::new(cfg) {
+            Ok(b) => Some(b),
+            Err(err) => {
+                write_stderr(&format!(
+                    "ANVIKSHA API client initialization warning: {err}"
+                ));
+                None
             }
-        }
+        },
         Ok(_) => None,
         Err(err) => {
             write_stderr(&format!("ANVIKSHA configuration warning: {err}"));

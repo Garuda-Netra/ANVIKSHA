@@ -14,7 +14,7 @@ import {
   ManuscriptSelect,
 } from '../../design-system/FormControls';
 import { ManuscriptSeal } from '../../design-system/ManuscriptSeal';
-import { useActiveCase, useAuthSession } from '../../hooks';
+import { useActiveCase, useApiClient } from '../../hooks';
 import type {
   DeepCapabilityId,
   DeepConnectorCapabilitiesDto,
@@ -22,7 +22,6 @@ import type {
   DeepInvestigationExecutionResponseDto,
 } from '../../types/api';
 import type { NavSectionId } from '../../types/identity';
-import { roleHasPermission } from '../../types/rbac';
 import { FindingsTable } from '../shared/FindingsTable';
 import { RequireActiveCase } from '../shared/RequireActiveCase';
 import {
@@ -76,9 +75,8 @@ export function DeepSearchPage({
 }: {
   onNavigate: (page: NavSectionId) => void;
 }) {
-  const { auth, api } = useAuthSession();
+  const { api } = useApiClient();
   const { activeCase } = useActiveCase();
-  const canManage = roleHasPermission(auth.session?.role, 'INVESTIGATION_MANAGE');
 
   const [capabilities, setCapabilities] = useState<DeepConnectorCapabilitiesDto[]>([]);
   const [selectedConnector, setSelectedConnector] = useState<string>('');
@@ -321,10 +319,7 @@ export function DeepSearchPage({
 
         <div className="mt-4 flex flex-wrap items-center gap-3">
           {!running ? (
-            <ManuscriptButton
-              disabled={!canManage}
-              onClick={() => void handleRun()}
-            >
+            <ManuscriptButton onClick={() => void handleRun()}>
               Execute Deep Search
             </ManuscriptButton>
           ) : (

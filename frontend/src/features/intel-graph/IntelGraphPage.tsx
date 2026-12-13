@@ -20,7 +20,7 @@ import {
   ManuscriptSelect,
 } from '../../design-system/FormControls';
 import { ManuscriptSeal } from '../../design-system/ManuscriptSeal';
-import { useActiveCase, useAuthSession } from '../../hooks';
+import { useActiveCase, useApiClient } from '../../hooks';
 import type {
   CorrelationClassification,
   EntityType,
@@ -31,7 +31,6 @@ import type {
   RelationshipReviewState,
 } from '../../types/api';
 import type { NavSectionId } from '../../types/identity';
-import { roleHasPermission } from '../../types/rbac';
 import { RequireActiveCase } from '../shared/RequireActiveCase';
 import { formatUtcDate } from '../shared/validation';
 
@@ -114,9 +113,8 @@ export function IntelGraphPage({
 }: {
   onNavigate: (page: NavSectionId) => void;
 }) {
-  const { auth, api } = useAuthSession();
+  const { api } = useApiClient();
   const { activeCase } = useActiveCase();
-  const canReview = roleHasPermission(auth.session?.role, 'FINDING_MANAGE');
 
   const [entities, setEntities] = useState<IntelEntityDto[]>([]);
   const [relationships, setRelationships] = useState<IntelRelationshipDto[]>([]);
@@ -248,7 +246,7 @@ export function IntelGraphPage({
 
   const handleSubmitReview = async (e: FormEvent) => {
     e.preventDefault();
-    if (!activeCase || !relDetail || !canReview) return;
+    if (!activeCase || !relDetail) return;
     const reason = reviewReasonInput.trim();
     if (!reason) {
       setReviewFeedback('Provide an investigator review rationale before submitting.');
@@ -317,7 +315,7 @@ export function IntelGraphPage({
           <>
             <ManuscriptButton
               variant="secondary"
-              disabled={correlating || !canReview}
+              disabled={correlating}
               onClick={() => void handleRunCorrelation()}
             >
               {correlating ? 'Correlating...' : 'Re-run Correlation'}
@@ -406,11 +404,9 @@ export function IntelGraphPage({
           title="No Correlated Entities Persisted Yet"
           description="Collect findings via Normal, Deep, or Advanced Deep Search, then run correlation to construct the case intelligence graph."
           action={
-            canReview ? (
-              <ManuscriptButton onClick={() => void handleRunCorrelation()}>
-                Run Case Correlation Now
-              </ManuscriptButton>
-            ) : undefined
+            <ManuscriptButton onClick={() => void handleRunCorrelation()}>
+              Run Case Correlation Now
+            </ManuscriptButton>
           }
         />
       ) : (
@@ -692,62 +688,56 @@ export function IntelGraphPage({
                     </p>
                   </div>
 
-                  {canReview ? (
-                    <form
-                      onSubmit={(e) => void handleSubmitReview(e)}
-                      className="space-y-2.5 border-t border-[#C2AC84] pt-3"
+                  <form
+                    onSubmit={(e) => void handleSubmitReview(e)}
+                    className="space-y-2.5 border-t border-[#C2AC84] pt-3"
+                  >
+                    <FormField id="rel-review-state" label="Record Review Decision">
+                      <ManuscriptSelect
+                        id="rel-review-state"
+                        value={reviewStateInput}
+                        onChange={(e) =>
+                          setReviewStateInput(
+                            e.target.value as RelationshipReviewState,
+                          )
+                        }
+                      >
+                        <option value="SUGGESTED">SUGGESTED</option>
+                        <option value="ACCEPTED">ACCEPTED</option>
+                        <option value="REJECTED">REJECTED</option>
+                        <option value="NEEDS_REVIEW">NEEDS_REVIEW</option>
+                      </ManuscriptSelect>
+                    </FormField>
+
+                    <FormField
+                      id="rel-review-reason"
+                      label="Investigator Justification"
+                      required
                     >
-                      <FormField id="rel-review-state" label="Record Review Decision">
-                        <ManuscriptSelect
-                          id="rel-review-state"
-                          value={reviewStateInput}
-                          onChange={(e) =>
-                            setReviewStateInput(
-                              e.target.value as RelationshipReviewState,
-                            )
-                          }
-                        >
-                          <option value="SUGGESTED">SUGGESTED</option>
-                          <option value="ACCEPTED">ACCEPTED</option>
-                          <option value="REJECTED">REJECTED</option>
-                          <option value="NEEDS_REVIEW">NEEDS_REVIEW</option>
-                        </ManuscriptSelect>
-                      </FormField>
-
-                      <FormField
+                      <ManuscriptInput
                         id="rel-review-reason"
-                        label="Investigator Justification"
-                        required
-                      >
-                        <ManuscriptInput
-                          id="rel-review-reason"
-                          value={reviewReasonInput}
-                          onChange={(e) => setReviewReasonInput(e.target.value)}
-                          placeholder="Verified corroborating domain proof..."
-                        />
-                      </FormField>
+                        value={reviewReasonInput}
+                        onChange={(e) => setReviewReasonInput(e.target.value)}
+                        placeholder="Verified corroborating domain proof..."
+                      />
+                    </FormField>
 
-                      {reviewFeedback ? (
-                        <p className="rounded border border-[#C2AC84] bg-[#EADEC4]/65 p-2 text-xs text-[#231914]">
-                          {reviewFeedback}
-                        </p>
-                      ) : null}
+                    {reviewFeedback ? (
+                      <p className="rounded border border-[#C2AC84] bg-[#EADEC4]/65 p-2 text-xs text-[#231914]">
+                        {reviewFeedback}
+                      </p>
+                    ) : null}
 
-                      <ManuscriptButton
-                        type="submit"
-                        className="w-full"
-                        disabled={submittingReview}
-                      >
-                        {submittingReview
-                          ? 'Saving Review...'
-                          : `Save Decision (Lock v${relDetail.relationship.version})`}
-                      </ManuscriptButton>
-                    </form>
-                  ) : (
-                    <p className="rounded border border-[#C2AC84] bg-[#EADEC4]/60 p-2 text-xs text-[#5C4838]">
-                      Read-only role ({auth.session?.role}): relationship review mutations are disabled by PolicyEngine.
-                    </p>
-                  )}
+                    <ManuscriptButton
+                      type="submit"
+                      className="w-full"
+                      disabled={submittingReview}
+                    >
+                      {submittingReview
+                        ? 'Saving Review...'
+                        : `Save Decision (Lock v${relDetail.relationship.version})`}
+                    </ManuscriptButton>
+                  </form>
 
                   {relDetail.decisions.length > 0 ? (
                     <div className="border-t border-[#C2AC84]/60 pt-2">

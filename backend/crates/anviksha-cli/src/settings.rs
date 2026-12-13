@@ -1,12 +1,12 @@
-//! Option 4 — Settings interface displaying secret-safe runtime diagnostics,
-//! authentication controls, and case management.
+//! Option 4 — Settings interface displaying secret-safe runtime diagnostics
+//! and case management.
 
 use crate::backend::{CliBackend, SystemStatusReport};
 use crate::cli::SettingsSectionArg;
 use crate::error::{CliError, CliResult};
 use crate::menu::MenuAction;
 use crate::ui::{MenuDisplayItem, TerminalSession};
-use crate::workflows::{run_auth_interactive, run_case_management_interactive, WorkflowExit};
+use crate::workflows::{run_case_management_interactive, WorkflowExit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsItem {
@@ -16,7 +16,6 @@ pub enum SettingsItem {
     ApiConnectionStatus,
     EvidenceStorageStatus,
     DatabaseStatus,
-    AuthenticationSession,
     CaseManagement,
 }
 
@@ -29,14 +28,13 @@ const SETTINGS_REPORT_ITEMS: [SettingsItem; 6] = [
     SettingsItem::DatabaseStatus,
 ];
 
-const SETTINGS_MENU_ITEMS: [SettingsItem; 8] = [
+const SETTINGS_MENU_ITEMS: [SettingsItem; 7] = [
     SettingsItem::ApplicationInfo,
     SettingsItem::ConfigurationStatus,
     SettingsItem::ConnectorStatus,
     SettingsItem::ApiConnectionStatus,
     SettingsItem::EvidenceStorageStatus,
     SettingsItem::DatabaseStatus,
-    SettingsItem::AuthenticationSession,
     SettingsItem::CaseManagement,
 ];
 
@@ -49,7 +47,6 @@ impl SettingsItem {
             Self::ApiConnectionStatus => "API Connection Status",
             Self::EvidenceStorageStatus => "Evidence Storage Status",
             Self::DatabaseStatus => "Database Status (Redacted)",
-            Self::AuthenticationSession => "Authentication & OIDC Session",
             Self::CaseManagement => "Case Management (List / Select / Create)",
         }
     }
@@ -88,11 +85,6 @@ pub fn run_settings_interactive(
         };
 
         match section {
-            SettingsItem::AuthenticationSession => {
-                if matches!(run_auth_interactive(term, backend)?, WorkflowExit::ExitApp) {
-                    return Ok(WorkflowExit::ExitApp);
-                }
-            }
             SettingsItem::CaseManagement => {
                 if matches!(
                     run_case_management_interactive(term, backend)?,
@@ -156,8 +148,6 @@ fn render_settings_section(
             term.write_line(&format!("  Platform   : {} (अन्वीक्षा)", report.app_name))?;
             term.write_line(&format!("  CLI Version: {}", report.app_version))?;
             term.write_line(&format!("  Environment: {}", report.environment))?;
-            term.write_line(&format!("  Auth State : {}", report.auth_status))?;
-            term.write_line(&format!("  OIDC       : {}", report.oidc_status))?;
             term.write_line(&format!(
                 "  Active Case: {}",
                 report.active_case_id.as_deref().unwrap_or("NONE")
@@ -186,8 +176,6 @@ fn render_settings_section(
         }
         SettingsItem::ApiConnectionStatus => {
             term.write_line(&format!("  API Status : {}", report.api_connection_status))?;
-            term.write_line(&format!("  Auth State : {}", report.auth_status))?;
-            term.write_line(&format!("  OIDC       : {}", report.oidc_status))?;
         }
         SettingsItem::EvidenceStorageStatus => {
             term.write_line(&format!(
@@ -198,7 +186,7 @@ fn render_settings_section(
         SettingsItem::DatabaseStatus => {
             term.write_line(&format!("  Database   : {}", report.database_status))?;
         }
-        SettingsItem::AuthenticationSession | SettingsItem::CaseManagement => {}
+        SettingsItem::CaseManagement => {}
     }
     Ok(())
 }

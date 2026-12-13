@@ -1,12 +1,11 @@
 //! Hardened REST client communicating with `anviksha-api` over HTTP/HTTPS.
 //!
-//! Enforces strict timeouts, disables automatic redirects on authenticated requests,
-//! limits streamed response body sizes, propagates `X-Request-Id`, and never logs
-//! `Authorization` headers or bearer access tokens.
+//! Enforces strict timeouts, disables automatic redirects on API requests,
+//! limits streamed response body sizes, and propagates `X-Request-Id`.
 
 use std::fmt;
 
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use reqwest::{Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -16,7 +15,6 @@ use anviksha_core::CaseId;
 
 use crate::config::CliApiConfig;
 use crate::error::{CliError, CliResult};
-use crate::token_store::TrustedInvestigatorIdentity;
 
 #[derive(Debug, Deserialize)]
 struct ApiSuccessEnvelope<T> {
@@ -404,106 +402,58 @@ impl AnvikshaApiClient {
 
     /// Queries unauthenticated `/api/v1/health` (service + database liveness only).
     pub async fn health(&self) -> CliResult<ApiReply<ApiHealthView>> {
-        self.send_json::<(), ApiHealthView>(Method::GET, "/api/v1/health", None, None)
+        self.send_json::<(), ApiHealthView>(Method::GET, "/api/v1/health", None)
             .await
     }
 
-    /// Queries authenticated `GET /api/v1/auth/session` to resolve trusted DB investigator identity.
-    ///
-    /// Returns `Ok(None)` if a compatible server does not expose `/api/v1/auth/session` (`404`).
-    pub async fn session_identity(
-        &self,
-        bearer_token: &str,
-    ) -> CliResult<Option<ApiReply<TrustedInvestigatorIdentity>>> {
-        match self
-            .send_json::<(), TrustedInvestigatorIdentity>(
-                Method::GET,
-                "/api/v1/auth/session",
-                Some(bearer_token),
-                None,
-            )
+    pub async fn list_cases(&self) -> CliResult<ApiReply<Vec<ApiCaseSummary>>> {
+        self.send_json::<(), Vec<ApiCaseSummary>>(Method::GET, "/api/v1/cases", None)
             .await
-        {
-            Ok(reply) => Ok(Some(reply)),
-            Err(CliError::ResourceNotFound { .. }) => Ok(None),
-            Err(err) => Err(err),
-        }
     }
 
-    pub async fn list_cases(&self, bearer_token: &str) -> CliResult<ApiReply<Vec<ApiCaseSummary>>> {
-        self.send_json::<(), Vec<ApiCaseSummary>>(
-            Method::GET,
-            "/api/v1/cases",
-            Some(bearer_token),
-            None,
-        )
-        .await
-    }
-
-    pub async fn get_case(
-        &self,
-        bearer_token: &str,
-        case_id: &CaseId,
-    ) -> CliResult<ApiReply<ApiCaseSummary>> {
+    pub async fn get_case(&self, case_id: &CaseId) -> CliResult<ApiReply<ApiCaseSummary>> {
         let path = format!("/api/v1/cases/{}", case_id.as_str());
-        self.send_json::<(), ApiCaseSummary>(Method::GET, &path, Some(bearer_token), None)
+        self.send_json::<(), ApiCaseSummary>(Method::GET, &path, None)
             .await
     }
 
     pub async fn create_case(
         &self,
-        bearer_token: &str,
         payload: &CreateCasePayload<'_>,
     ) -> CliResult<ApiReply<ApiCaseSummary>> {
-        self.send_json(
-            Method::POST,
-            "/api/v1/cases",
-            Some(bearer_token),
-            Some(payload),
-        )
-        .await
+        self.send_json(Method::POST, "/api/v1/cases", Some(payload))
+            .await
     }
 
     pub async fn start_investigation(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
         payload: &StartInvestigationPayload<'_>,
     ) -> CliResult<ApiReply<ApiInvestigationExecution>> {
         let path = format!("/api/v1/cases/{}/investigations", case_id.as_str());
-        self.send_json(Method::POST, &path, Some(bearer_token), Some(payload))
-            .await
+        self.send_json(Method::POST, &path, Some(payload)).await
     }
 
     pub async fn start_deep_investigation(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
         payload: &StartDeepInvestigationPayload<'_>,
     ) -> CliResult<ApiReply<ApiInvestigationExecution>> {
         let path = format!("/api/v1/cases/{}/deep-investigations", case_id.as_str());
-        self.send_json(Method::POST, &path, Some(bearer_token), Some(payload))
-            .await
+        self.send_json(Method::POST, &path, Some(payload)).await
     }
 
     pub async fn list_investigations(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
     ) -> CliResult<ApiReply<Vec<ApiInvestigationSummary>>> {
         let path = format!("/api/v1/cases/{}/investigations", case_id.as_str());
-        self.send_json::<(), Vec<ApiInvestigationSummary>>(
-            Method::GET,
-            &path,
-            Some(bearer_token),
-            None,
-        )
-        .await
+        self.send_json::<(), Vec<ApiInvestigationSummary>>(Method::GET, &path, None)
+            .await
     }
 
     pub async fn get_investigation(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
         investigation_id: &str,
     ) -> CliResult<ApiReply<ApiInvestigationDetail>> {
@@ -523,28 +473,25 @@ impl AnvikshaApiClient {
             "/api/v1/cases/{}/investigations/{clean_inv}",
             case_id.as_str()
         );
-        self.send_json::<(), ApiInvestigationDetail>(Method::GET, &path, Some(bearer_token), None)
+        self.send_json::<(), ApiInvestigationDetail>(Method::GET, &path, None)
             .await
     }
 
     pub async fn list_findings(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
     ) -> CliResult<ApiReply<Vec<ApiFindingSummary>>> {
         let path = format!("/api/v1/cases/{}/findings", case_id.as_str());
-        self.send_json::<(), Vec<ApiFindingSummary>>(Method::GET, &path, Some(bearer_token), None)
+        self.send_json::<(), Vec<ApiFindingSummary>>(Method::GET, &path, None)
             .await
     }
 
     pub async fn list_deep_capabilities(
         &self,
-        bearer_token: &str,
     ) -> CliResult<ApiReply<Vec<ApiDeepConnectorCapabilities>>> {
         self.send_json::<(), Vec<ApiDeepConnectorCapabilities>>(
             Method::GET,
             "/api/v1/deep-investigations/capabilities",
-            Some(bearer_token),
             None,
         )
         .await
@@ -552,17 +499,15 @@ impl AnvikshaApiClient {
 
     pub async fn correlate_case(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
     ) -> CliResult<ApiReply<ApiCorrelationSummary>> {
         let path = format!("/api/v1/cases/{}/intel/correlate", case_id.as_str());
-        self.send_json::<(), ApiCorrelationSummary>(Method::POST, &path, Some(bearer_token), None)
+        self.send_json::<(), ApiCorrelationSummary>(Method::POST, &path, None)
             .await
     }
 
     pub async fn list_intel_entities(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
         entity_type: Option<&str>,
     ) -> CliResult<ApiReply<Vec<ApiIntelEntitySummary>>> {
@@ -574,30 +519,23 @@ impl AnvikshaApiClient {
             ),
             None => format!("/api/v1/cases/{}/intel/entities", case_id.as_str()),
         };
-        self.send_json::<(), Vec<ApiIntelEntitySummary>>(
-            Method::GET,
-            &path,
-            Some(bearer_token),
-            None,
-        )
-        .await
+        self.send_json::<(), Vec<ApiIntelEntitySummary>>(Method::GET, &path, None)
+            .await
     }
 
     pub async fn get_intel_entity(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
         entity_id: &str,
     ) -> CliResult<ApiReply<ApiIntelEntityDetail>> {
         let clean = validate_safe_path_segment(entity_id, "entity_id")?;
         let path = format!("/api/v1/cases/{}/intel/entities/{clean}", case_id.as_str());
-        self.send_json::<(), ApiIntelEntityDetail>(Method::GET, &path, Some(bearer_token), None)
+        self.send_json::<(), ApiIntelEntityDetail>(Method::GET, &path, None)
             .await
     }
 
     pub async fn list_intel_relationships(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
         review_state: Option<&str>,
         conflicts_only: bool,
@@ -615,18 +553,12 @@ impl AnvikshaApiClient {
             format!("?{}", params.join("&"))
         };
         let path = format!("/api/v1/cases/{}/intel/relationships{qs}", case_id.as_str());
-        self.send_json::<(), Vec<ApiIntelRelationshipSummary>>(
-            Method::GET,
-            &path,
-            Some(bearer_token),
-            None,
-        )
-        .await
+        self.send_json::<(), Vec<ApiIntelRelationshipSummary>>(Method::GET, &path, None)
+            .await
     }
 
     pub async fn get_intel_relationship(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
         relationship_id: &str,
     ) -> CliResult<ApiReply<ApiIntelRelationshipDetail>> {
@@ -635,18 +567,12 @@ impl AnvikshaApiClient {
             "/api/v1/cases/{}/intel/relationships/{clean}",
             case_id.as_str()
         );
-        self.send_json::<(), ApiIntelRelationshipDetail>(
-            Method::GET,
-            &path,
-            Some(bearer_token),
-            None,
-        )
-        .await
+        self.send_json::<(), ApiIntelRelationshipDetail>(Method::GET, &path, None)
+            .await
     }
 
     pub async fn review_intel_relationship(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
         relationship_id: &str,
         payload: &ReviewRelationshipPayload<'_>,
@@ -656,13 +582,11 @@ impl AnvikshaApiClient {
             "/api/v1/cases/{}/intel/relationships/{clean}/review",
             case_id.as_str()
         );
-        self.send_json(Method::POST, &path, Some(bearer_token), Some(payload))
-            .await
+        self.send_json(Method::POST, &path, Some(payload)).await
     }
 
     pub async fn query_intel(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
         kind: &str,
         param: Option<&str>,
@@ -681,17 +605,16 @@ impl AnvikshaApiClient {
             }
         }
         let path = format!("/api/v1/cases/{}/intel/query?{qs}", case_id.as_str());
-        self.send_json::<(), ApiIntelQueryResponse>(Method::GET, &path, Some(bearer_token), None)
+        self.send_json::<(), ApiIntelQueryResponse>(Method::GET, &path, None)
             .await
     }
 
     pub async fn get_case_timeline(
         &self,
-        bearer_token: &str,
         case_id: &CaseId,
     ) -> CliResult<ApiReply<ApiUnifiedTimeline>> {
         let path = format!("/api/v1/cases/{}/timeline", case_id.as_str());
-        self.send_json::<(), ApiUnifiedTimeline>(Method::GET, &path, Some(bearer_token), None)
+        self.send_json::<(), ApiUnifiedTimeline>(Method::GET, &path, None)
             .await
     }
 
@@ -699,7 +622,6 @@ impl AnvikshaApiClient {
         &self,
         method: Method,
         path: &str,
-        bearer_token: Option<&str>,
         body: Option<&Req>,
     ) -> CliResult<ApiReply<Resp>> {
         let url = format!("{}{path}", self.base_url);
@@ -707,10 +629,6 @@ impl AnvikshaApiClient {
             .http
             .request(method, &url)
             .header(ACCEPT, "application/json");
-
-        if let Some(tok) = bearer_token {
-            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
-        }
 
         if let Some(payload) = body {
             let bytes = serde_json::to_vec(payload).map_err(|_| CliError::ApiRequestFailed {
@@ -819,7 +737,7 @@ fn map_transport_error(err: reqwest::Error) -> CliError {
         CliError::ApiRequestFailed {
             status_code: None,
             error_code: "REDIRECT_BLOCKED".to_owned(),
-            message: "HTTP redirects are disabled on authenticated API requests".to_owned(),
+            message: "HTTP redirects are disabled on API requests".to_owned(),
             request_id: None,
         }
     } else {
@@ -848,7 +766,6 @@ fn map_error_status(
     };
 
     match status {
-        StatusCode::UNAUTHORIZED => CliError::AuthenticationRequired { reason: message },
         StatusCode::FORBIDDEN => CliError::PermissionDenied {
             reason: message,
             request_id,
