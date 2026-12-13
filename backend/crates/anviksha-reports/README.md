@@ -18,9 +18,9 @@ Evidence-backed investigation reporting engine for **ANVIKSHA (अन्वी�
    - Supports `PUBLISHED`, `EDITED_CONFIRMED`, `FIRST_OBSERVED`, `LAST_OBSERVED`, `COLLECTED`, `CONFIRMED_DELETION`, `UNCONFIRMED_ABSENCE_POST_OBSERVATION`, and `SOURCE_TIMESTAMP_UNAVAILABLE`.
    - Never converts `last_seen_at` or `first_detected_missing_at` into `CONFIRMED_DELETION`.
    - Preserves UTC RFC 3339 timestamps, original timezone metadata (`UTC+HH:MM`, named timezone), raw strings, and explicit unavailability reasons.
-4. **Deterministic Export & Integrity (`export.rs`):**
+- **Deterministic Export & Integrity (`export.rs`):**
    - Requires `Permission::ReportExport` and `Permission::ReportView`.
-   - Renders deterministic **JSON** (`schema_version = "1.0.0"`), RFC 4180 **CSV**, and CSP-hardened escaped **HTML**.
+   - Renders deterministic **JSON** (`schema_version = "1.0.0"`), RFC 4180 **CSV**, and CSP-hardened escaped **HTML**, including `entity_summaries` (strictly redacted), `relationship_review_breakdown` (`accepted_count`, `suggested_count`, `rejected_count`, `needs_review_count`, `unresolved_conflict_count`), `unresolved_conflicts`, and `unified_timeline` (`build_with_intelligence`).
    - Computes and verifies a **SHA-256** digest over exported bytes alongside an `evidence_manifest`.
 
 ---

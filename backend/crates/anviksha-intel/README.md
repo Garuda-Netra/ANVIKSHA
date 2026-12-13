@@ -38,8 +38,9 @@ Every entity records: `EntityId`, `EntityType`, `CaseId`, explicit `Option<Times
 - `ProfilesShareObservedAttribute`
 - `EntitySupportedByEvidence`
 - `OrganizationAssociatedWithDomain`
+- `ProfileAssociatedWithOrganization`
 
-Every relationship requires: `RelationshipId`, `CaseId`, distinct `source_entity_id` and `target_entity_id` (self-loops rejected), non-empty `evidence_refs`, `ConfidenceAssessment`, `CorrelationClassification`, `SourceTimestamp`, non-empty `data_origins`, and a non-empty analytical `explanation`. When public and private sources combine, `evidence_classification()` strictly preserves `AuthorizedPrivate`.
+Every relationship requires: `RelationshipId`, `CaseId`, distinct `source_entity_id` and `target_entity_id` (self-loops rejected), non-empty `evidence_refs`, `ConfidenceAssessment`, `CorrelationClassification`, `SourceTimestamp`, non-empty `data_origins`, and a non-empty analytical `explanation`, alongside `CorrelationScore`, `signals`, `conflicts`, `source_platforms`, `source_references`, `collection_timestamp`, optimistic `version`, and `RelationshipReviewState` (`SUGGESTED`, `ACCEPTED`, `REJECTED`, `NEEDS_REVIEW`) + `InvestigatorDecision` audit history. When public and private sources combine, `evidence_classification()` strictly preserves `AuthorizedPrivate`.
 
 ---
 
@@ -54,10 +55,18 @@ Every relationship requires: `RelationshipId`, `CaseId`, distinct `source_entity
    - Exact normalized display names (`+15`) or overlapping tokens (`+10`) without corroboration remain **`INSUFFICIENT_EVIDENCE`** (never `MODERATE_EVIDENCE` or `STRONG_EVIDENCE`).
 3. **Avatar Reuse & Shared Public Infrastructure:**
    - Identical avatar digests (`+20`) remain `WEAK_INDICATOR`; shared domain references (`+10`) remain `INSUFFICIENT_EVIDENCE` because CDNs, hosting providers, and copied images do not establish common ownership.
-4. **Evidence-Backed Strong Correlation:**
-   - `STRONG_EVIDENCE` (`score >= 70`) requires a corroborated direct indicator (e.g., matching verified email from high/medium-confidence evidence, `+50`, plus supporting username/profile signal) backed by **at least 2 distinct evidence artifacts** and **zero unresolved conflicts**. Single-artifact direct matches are capped at `MODERATE_EVIDENCE`.
+4. **Evidence-Backed Strong Correlation & Source Deduplication (`independent_evidence_count`):**
+   - `STRONG_EVIDENCE` (`score >= 70`) requires a corroborated direct indicator (`CorroboratedVerifiedEmail`, `ExactPublicProfileUrlMatch`, or `SharedPublicIdentifier`) backed by **at least 2 independent captured evidence sources** (deduplicating identical `evidence_id` values, identical payload `sha256` digests, and derived `parent_evidence_id` lineages so duplicate captures never inflate confidence) and **zero unresolved conflicts**. Single-artifact or uncaptured references are capped at `MODERATE_EVIDENCE`.
 5. **Conflicting Evidence Preservation:**
-   - Any contradiction (such as profiles sharing a username and name yet carrying `DisjointVerifiedEmails`) overrides positive weights and produces **`CONFLICTING_EVIDENCE`**, preserving conflicts in `conflicts`.
+   - Any contradiction (such as profiles carrying `DisjointVerifiedEmails` or same-platform `ConflictingAccountIdentifiers`) overrides positive weights and produces **`CONFLICTING_EVIDENCE`**, preserving conflicts in `conflicts`.
+
+---
+
+## 4. Cross-Platform Extraction, Review States & Unified Timeline (`extractor.rs`, `timeline.rs`)
+
+- **`CrossPlatformExtractor`:** Extracts deduplicated `IntelEntity` nodes (via `deterministic_entity_id`), structural relationships (`canonical_relationship_id`), and timeline events across **Bluesky**, **Mastodon**, **Reddit**, **GitHub**, **NVD**, and **Evidence Imports** (`Finding` + `CollectionSnapshot` + `HistoricalActivity`).
+- **`RelationshipReviewState`:** Relationships originate as `SUGGESTED` and never auto-promote to `ACCEPTED`. Authorized investigators record `InvestigatorDecision` entries (`ACCEPTED`, `REJECTED`, `NEEDS_REVIEW`) with attribution, UTC timestamp, and mandatory reason; `REJECTED` edges never silently resurrect on re-correlation.
+- **`UnifiedTimelineBuilder`:** Merges `PublicPost`, `PublicComment`, `ProfileObservation`, `ContentEditConfirmed`, `HistoricalSnapshot`, `CollectionEvent`, `CorrelationEvent`, `ReviewDecisionEvent`, `ContentNoLongerVisible`, and `ConfirmedDeletion` events into a deterministic chronological timeline preserving unavailable source timestamps and distinguishing unconfirmed missing content (`confirmed_deletion == false`) from verified deletions.
 
 ---
 
@@ -94,6 +103,6 @@ cargo test -p anviksha-intel
 ```
 
 **Known Limitations:**
-- Correlation rules cover structured `EntityValue` attributes (profiles, usernames, verified emails, domains, avatars, names); full-text NLP, image perceptual hashing, CVE/NVD matching integration, and database/graph persistence belong to future stages.
-- Graph storage is strictly in-memory per case (`IntelligenceGraph`); no graph database is connected in this prompt.
-- Heuristic correlation weights are analytical triage indicators, not statistical likelihood ratios.
+- Correlation rules inspect structured normalized attributes (`EntityValue`, `CollectionSnapshot`, `HistoricalActivity`, and `Finding` attributes); full-text NLP, biometric/perceptual image similarity, and live DNS/RDAP probing belong to future stages.
+- `IntelligenceGraph` remains the in-memory graph abstraction inside `anviksha-intel`; persistent storage and transactional SQLite/PostgreSQL synchronization live in `anviksha-storage` (`IntelGraphRepository`) and `anviksha-engine`.
+- Heuristic correlation weights (`0..=100`) are analytical triage indicators, not statistically calibrated likelihood ratios.

@@ -57,6 +57,14 @@ Versioned Axum REST API foundation for **ANVIKSHA (अन्वीक्षा)*
 | `GET` | `/api/v1/cases/{case_id}/investigations` | Bearer | `INVESTIGATION_VIEW` (case-scoped) | `200`, `401`, `403`, `404` |
 | `GET` | `/api/v1/cases/{case_id}/investigations/{investigation_id}` | Bearer | `INVESTIGATION_VIEW`, `FINDING_VIEW` | `200`, `401`, `403`, `404` |
 | `GET` | `/api/v1/cases/{case_id}/findings` | Bearer | `FINDING_VIEW` (case-scoped) | `200`, `401`, `403`, `404` |
+| `POST` | `/api/v1/cases/{case_id}/intel/correlate` | Bearer | `FINDING_MANAGE`, `EVIDENCE_VIEW` (case-scoped) | `200`, `401`, `403`, `404` |
+| `GET` | `/api/v1/cases/{case_id}/intel/entities` | Bearer | `FINDING_VIEW` (case-scoped) | `200`, `400`, `401`, `403`, `404` |
+| `GET` | `/api/v1/cases/{case_id}/intel/entities/{entity_id}` | Bearer | `FINDING_VIEW`, `EVIDENCE_VIEW` (case-scoped) | `200`, `401`, `403`, `404` |
+| `GET` | `/api/v1/cases/{case_id}/intel/relationships` | Bearer | `FINDING_VIEW` (case-scoped) | `200`, `400`, `401`, `403`, `404` |
+| `GET` | `/api/v1/cases/{case_id}/intel/relationships/{relationship_id}` | Bearer | `FINDING_VIEW` (case-scoped) | `200`, `401`, `403`, `404` |
+| `POST` | `/api/v1/cases/{case_id}/intel/relationships/{relationship_id}/review` | Bearer | `FINDING_MANAGE` (case-scoped) | `200`, `400`, `401`, `403`, `404`, `409` (`VERSION_CONFLICT`) |
+| `GET` | `/api/v1/cases/{case_id}/intel/query` | Bearer | `FINDING_VIEW` (case-scoped) | `200`, `400`, `401`, `403`, `404` |
+| `GET` | `/api/v1/cases/{case_id}/timeline` | Bearer | `FINDING_VIEW`, `EVIDENCE_VIEW` (case-scoped) | `200`, `401`, `403`, `404` |
 | `POST` | `/api/v1/cases/{case_id}/reports` | Bearer | `CASE_VIEW`, `INVESTIGATION_VIEW`, `FINDING_VIEW`, `REPORT_VIEW`, `REPORT_EXPORT` | `201`, `400`, `401`, `403`, `404`, `413` |
 | `GET` | `/api/v1/cases/{case_id}/reports/{report_id}` | Bearer | `REPORT_VIEW` (case-scoped) | `200`, `401`, `403`, `404` |
 

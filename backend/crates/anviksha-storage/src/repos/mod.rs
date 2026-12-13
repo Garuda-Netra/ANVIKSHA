@@ -4,6 +4,7 @@ pub mod audit;
 pub mod cases;
 pub mod findings;
 pub mod identity_mappings;
+pub mod intel;
 pub mod investigations;
 pub mod investigators;
 
@@ -32,5 +33,9 @@ pub use audit::AuditRepository;
 pub use cases::CaseRepository;
 pub use findings::{EvidenceMetadataRecord, EvidenceMetadataRepository, FindingRepository};
 pub use identity_mappings::{CaseMembershipRepository, IdentityMappingRepository};
+pub use intel::{
+    IntelGraphRepository, IntelRelationshipFilter, PersistedCorrelationHistoryRecord,
+    PersistedEntityRecord, PersistedRelationshipDecisionRecord, PersistedRelationshipRecord,
+};
 pub use investigations::InvestigationRepository;
 pub use investigators::InvestigatorRepository;

@@ -22,19 +22,29 @@
 pub mod correlation;
 pub mod entity;
 pub mod error;
+pub mod extractor;
 pub mod graph;
 pub mod relationship;
+pub mod timeline;
 
 pub use correlation::{
-    ConflictIndicator, ConflictKind, CorrelationAssessment, CorrelationEngine, CorrelationScore,
-    CorrelationSignal, CorrelationSignalKind,
+    independent_evidence_count, ConflictIndicator, ConflictKind, CorrelationAssessment,
+    CorrelationEngine, CorrelationScore, CorrelationSignal, CorrelationSignalKind,
 };
-pub use entity::{EntityId, EntitySpec, EntityType, EntityValue, IntelEntity};
+pub use entity::{
+    deterministic_entity_id, EntityId, EntitySpec, EntityType, EntityValue, IntelEntity,
+};
 pub use error::{IntelError, IntelResult};
+pub use extractor::{CrossPlatformExtractor, ExtractionOutput};
 pub use graph::{ConnectedEntity, ExportedEdge, ExportedGraph, ExportedNode, IntelligenceGraph};
 pub use relationship::{
-    CorrelationClassification, IntelRelationship, RelationshipId, RelationshipSpec,
-    RelationshipType,
+    canonical_relationship_id, CorrelationClassification, CorrelationHistoryEntry,
+    IntelRelationship, InvestigatorDecision, RelationshipId, RelationshipReviewState,
+    RelationshipSpec, RelationshipType,
+};
+pub use timeline::{
+    classify_historical_state, TimelineEventKind, TimelineEventOriginCategory, UnifiedTimeline,
+    UnifiedTimelineBuilder, UnifiedTimelineEvent,
 };
 
 use anviksha_core::{CrateDescriptor, CrateStage};
@@ -1019,5 +1029,461 @@ mod tests {
             exported.edges[0].data_origin_classification,
             "AUTHORIZED_PRIVATE"
         );
+    }
+
+    #[test]
+    fn duplicate_sha256_and_parent_lineage_do_not_inflate_confidence_to_strong() {
+        let pol = policy();
+        let ctx = access_ctx(InvestigatorRole::Analyst, &["case-a"]);
+        let case_id = CaseId::new("case-a").expect("case");
+
+        // Same payload SHA-256 captured twice under different evidence IDs must count as ONE
+        // independent source, preventing inflation to STRONG_EVIDENCE.
+        let p1 = profile_entity(
+            "prof-dup-1",
+            "case-a",
+            "GitHub",
+            "shared_dev",
+            Some("Dev Name"),
+            &["dev@example.org"],
+            None,
+            &[],
+            DataOrigin::PublicWeb,
+            "ev-dup-1",
+            'e',
+        );
+        let p2_same_sha = profile_entity(
+            "prof-dup-2",
+            "case-a",
+            "Bluesky",
+            "shared_dev",
+            Some("Dev Name"),
+            &["dev@example.org"],
+            None,
+            &[],
+            DataOrigin::PublicWeb,
+            "ev-dup-2",
+            'e', // identical sha256!
+        );
+
+        let res = CorrelationEngine::new()
+            .correlate_case(
+                Some(&ctx),
+                &pol,
+                &case_id,
+                &[p1.clone(), p2_same_sha],
+                ts("2026-12-12T03:05:00Z"),
+            )
+            .expect("correlation succeeds");
+        assert_eq!(res.len(), 1);
+        assert_eq!(
+            res[0].classification,
+            CorrelationClassification::ModerateEvidence
+        );
+
+        // Derived child artifact referencing parent_evidence_id of p1 also counts as ONE lineage.
+        let child_ev = EvidenceReference::captured(
+            EvidenceId::new("ev-child-derived").expect("ev"),
+            digest('f'),
+            256,
+            Some("application/json"),
+            Some(EvidenceId::new("ev-dup-1").expect("parent")),
+        )
+        .expect("child ev");
+        let p3_child = IntelEntity::try_new(EntitySpec {
+            id: EntityId::new("prof-child-3").expect("id"),
+            case_id: case_id.clone(),
+            value: EntityValue::social_profile(
+                "Mastodon",
+                "shared_dev",
+                Some("Dev Name".to_owned()),
+                "https://mastodon.example.org/@shared_dev",
+                vec!["dev@example.org".to_owned()],
+                None,
+                vec![],
+            )
+            .expect("profile"),
+            first_observed: None,
+            last_observed: None,
+            evidence_refs: vec![child_ev],
+            data_origin: DataOrigin::PublicWeb,
+            confidence: ConfidenceAssessment::new(ConfidenceLevel::High, "Derived").expect("conf"),
+        })
+        .expect("ent");
+
+        let child_res = CorrelationEngine::new()
+            .correlate_case(
+                Some(&ctx),
+                &pol,
+                &case_id,
+                &[p1, p3_child],
+                ts("2026-12-12T03:05:00Z"),
+            )
+            .expect("child lineage correlation");
+        assert_eq!(
+            child_res[0].classification,
+            CorrelationClassification::ModerateEvidence
+        );
+    }
+
+    #[test]
+    fn conflicting_same_platform_account_identifiers_force_conflict() {
+        let pol = policy();
+        let ctx = access_ctx(InvestigatorRole::Analyst, &["case-a"]);
+        let case_id = CaseId::new("case-a").expect("case");
+
+        let p1 = profile_entity(
+            "prof-id-1",
+            "case-a",
+            "Bluesky",
+            "handle_x",
+            None,
+            &[],
+            None,
+            &[],
+            DataOrigin::PublicWeb,
+            "ev-id-1",
+            '1',
+        )
+        .with_provenance(
+            vec!["bluesky".to_owned()],
+            vec!["https://bluesky.example.org/u/handle_x".to_owned()],
+            vec!["did:plc:alpha111".to_owned()],
+            vec![],
+        );
+
+        let p2 = profile_entity(
+            "prof-id-2",
+            "case-a",
+            "Bluesky",
+            "handle_x",
+            None,
+            &[],
+            None,
+            &[],
+            DataOrigin::PublicWeb,
+            "ev-id-2",
+            '2',
+        )
+        .with_provenance(
+            vec!["bluesky".to_owned()],
+            vec!["https://bluesky.example.org/u/handle_x".to_owned()],
+            vec!["did:plc:beta222".to_owned()],
+            vec![],
+        );
+
+        let res = CorrelationEngine::new()
+            .correlate_case(
+                Some(&ctx),
+                &pol,
+                &case_id,
+                &[p1, p2],
+                ts("2026-12-12T03:05:00Z"),
+            )
+            .expect("conflict detection");
+        assert_eq!(res.len(), 1);
+        assert_eq!(
+            res[0].classification,
+            CorrelationClassification::ConflictingEvidence
+        );
+        assert!(res[0]
+            .conflicts
+            .iter()
+            .any(|c| c.kind == ConflictKind::ConflictingAccountIdentifiers));
+    }
+
+    #[test]
+    fn review_decision_workflow_and_unified_timeline_ordering() {
+        let case_id = CaseId::new("case-a").expect("case");
+        let e1 = EntityId::new("ent-1").expect("e1");
+        let e2 = EntityId::new("ent-2").expect("e2");
+        let obs = SourceTimestamp::available(ts("2026-12-10T10:00:00Z"), TimezoneInfo::Utc, None)
+            .expect("ts");
+
+        let mut rel = IntelRelationship::try_new(RelationshipSpec {
+            id: canonical_relationship_id(RelationshipType::UsernameObservedOnProfile, &e1, &e2)
+                .expect("rid"),
+            case_id: case_id.clone(),
+            relationship_type: RelationshipType::UsernameObservedOnProfile,
+            source_entity_id: e1,
+            target_entity_id: e2,
+            evidence_refs: vec![ev_ref("ev-rev-1", '7')],
+            confidence: ConfidenceAssessment::new(ConfidenceLevel::Medium, "Handle match")
+                .expect("conf"),
+            classification: CorrelationClassification::WeakIndicator,
+            observed_at: obs,
+            data_origins: vec![DataOrigin::PublicWeb],
+            explanation: "Cross-platform username match".to_owned(),
+        })
+        .expect("rel");
+        assert_eq!(rel.review_state(), RelationshipReviewState::Suggested);
+
+        let inv_id = InvestigatorId::new("inv-lead-1").expect("inv");
+        // Blank reason must fail.
+        let blank_err = rel.apply_decision(
+            "dec-0",
+            inv_id.clone(),
+            RelationshipReviewState::Rejected,
+            ts("2026-12-12T10:00:00Z"),
+            "   ",
+        );
+        assert!(blank_err.is_err());
+
+        let decision = rel
+            .apply_decision(
+                "dec-1",
+                inv_id,
+                RelationshipReviewState::Rejected,
+                ts("2026-12-12T11:00:00Z"),
+                "Different account creation dates and disjoint infrastructure",
+            )
+            .expect("valid decision")
+            .clone();
+        assert_eq!(rel.review_state(), RelationshipReviewState::Rejected);
+        assert_eq!(rel.version(), 2);
+
+        let ev_missing = UnifiedTimelineEvent {
+            event_id: "ev-missing".to_owned(),
+            case_id: case_id.clone(),
+            kind: TimelineEventKind::ContentNoLongerVisible,
+            origin_category: TimelineEventOriginCategory::SourceActivity,
+            platform: "bluesky".to_owned(),
+            actor_ref: Some("handle.bsky.social".to_owned()),
+            source_url: None,
+            source_timestamp: SourceTimestamp::unavailable(
+                anviksha_core::TimestampUnavailableReason::NotExposedBySource,
+            ),
+            collected_at: ts("2026-12-12T09:00:00Z"),
+            confirmed_deletion: false,
+            historical_state: Some("NO_LONGER_VISIBLE".to_owned()),
+            data_origin: DataOrigin::PublicWeb,
+            evidence_refs: vec![ev_ref("ev-miss-1", '8')],
+            related_entity_ids: vec![],
+            related_relationship_id: None,
+            summary: "Post not returned on follow-up poll".to_owned(),
+        };
+        let ev_post = UnifiedTimelineEvent {
+            event_id: "ev-post".to_owned(),
+            case_id: case_id.clone(),
+            kind: TimelineEventKind::PublicPost,
+            origin_category: TimelineEventOriginCategory::SourceActivity,
+            platform: "mastodon".to_owned(),
+            actor_ref: Some("alice".to_owned()),
+            source_url: Some("https://mastodon.example.org/@alice/1".to_owned()),
+            source_timestamp: SourceTimestamp::available(
+                ts("2026-12-12T08:00:00Z"),
+                TimezoneInfo::Utc,
+                None,
+            )
+            .expect("ts"),
+            collected_at: ts("2026-12-12T10:00:00Z"),
+            confirmed_deletion: false,
+            historical_state: None,
+            data_origin: DataOrigin::PublicWeb,
+            evidence_refs: vec![ev_ref("ev-post-1", '9')],
+            related_entity_ids: vec![],
+            related_relationship_id: None,
+            summary: "Published status".to_owned(),
+        };
+        let ev_dec = UnifiedTimelineEvent::from_decision(&decision, None, DataOrigin::PublicWeb);
+
+        let tl = UnifiedTimelineBuilder::build(&case_id, vec![ev_dec, ev_missing, ev_post])
+            .expect("timeline build");
+        assert_eq!(tl.events.len(), 3);
+        assert_eq!(tl.events[0].event_id, "ev-post");
+        assert_eq!(tl.events[1].event_id, "ev-missing");
+        assert_eq!(tl.events[2].event_id, "tl-dec-dec-1");
+        assert_eq!(tl.unavailable_timestamp_count, 2);
+        assert_eq!(tl.confirmed_deletion_count, 0);
+        assert_eq!(tl.no_longer_visible_count, 1);
+        assert_eq!(tl.investigator_action_count, 1);
+        assert_eq!(tl.source_event_count, 2);
+    }
+
+    #[test]
+    fn cross_platform_extractor_unifies_findings_and_preserves_missing_vs_deleted_rules() {
+        let case_id = CaseId::new("case-xplat").expect("case");
+        let inv_id = InvestigatorId::new("inv-x").expect("inv");
+        let invg_id = anviksha_core::InvestigationId::new("invg-x").expect("invg");
+        let collected = ts("2026-12-12T12:00:00Z");
+
+        let make_finding = |fid: &str,
+                            src_id: &str,
+                            src_name: &str,
+                            loc_url: &str,
+                            origin: DataOrigin,
+                            ev_id: &str,
+                            ev_ch: char,
+                            attrs: Vec<(&str, &str)>|
+         -> anviksha_core::Finding {
+            let mut f_attrs = Vec::new();
+            for (k, v) in attrs {
+                f_attrs.push(
+                    anviksha_core::FindingAttribute::new(
+                        k,
+                        anviksha_core::AttributeValue::Text(v.to_owned()),
+                    )
+                    .expect("attr"),
+                );
+            }
+            let src = anviksha_core::SourceReference::new(
+                anviksha_core::SourceId::new(src_id).expect("sid"),
+                src_name,
+                anviksha_core::SourceLocator::url(loc_url).expect("url"),
+                origin,
+            )
+            .expect("src");
+            let col = anviksha_core::CollectionMetadata::new(
+                collected,
+                inv_id.clone(),
+                invg_id.clone(),
+                anviksha_core::InvestigationMode::AdvancedDeepSearch,
+                SourceTimestamp::available(ts("2026-12-11T10:00:00Z"), TimezoneInfo::Utc, None)
+                    .expect("ts"),
+                "0.1.0",
+            )
+            .expect("col");
+            anviksha_core::Finding::try_new(anviksha_core::FindingSpec {
+                id: anviksha_core::FindingId::new(fid).expect("fid"),
+                case_id: case_id.clone(),
+                finding_type: anviksha_core::FindingType::Profile,
+                source: src,
+                collection: col,
+                confidence: ConfidenceAssessment::new(ConfidenceLevel::High, "Captured record")
+                    .expect("conf"),
+                evidence: ev_ref(ev_id, ev_ch),
+                status: anviksha_core::FindingStatus::Observed,
+                severity: anviksha_core::SeverityLevel::Informational,
+                payload: anviksha_core::FindingPayload::Present {
+                    summary: "Observed cross-platform profile".to_owned(),
+                    attributes: f_attrs,
+                },
+            })
+            .expect("finding")
+        };
+
+        let f_bsky = make_finding(
+            "f-bsky",
+            "bluesky-public",
+            "Bluesky",
+            "https://bsky.app/profile/alice.bsky.social",
+            DataOrigin::PublicWeb,
+            "ev-xp-1",
+            '1',
+            vec![
+                ("username", "alice.bsky.social"),
+                ("did", "did:plc:alice123"),
+                ("linked_domain", "alice-security.example"),
+            ],
+        );
+        let f_github = make_finding(
+            "f-github",
+            "github-public",
+            "GitHub",
+            "https://github.com/alice-sec",
+            DataOrigin::PublicWeb,
+            "ev-xp-2",
+            '2',
+            vec![
+                ("username", "alice-sec"),
+                ("linked_domain", "alice-security.example"),
+                ("verified_email", "alice@alice-security.example"),
+                ("organization", "OpenSec Lab"),
+            ],
+        );
+        let f_import = make_finding(
+            "f-import",
+            "evidence-import",
+            "EvidenceImport",
+            "https://mastodon.example.org/@alice_sec",
+            DataOrigin::AccountOwnerExport,
+            "ev-xp-3",
+            '3',
+            vec![
+                ("username", "alice_sec"),
+                ("verified_email", "alice@alice-security.example"),
+                ("organization", "OpenSec Lab"),
+            ],
+        );
+
+        let snap = anviksha_core::CollectionSnapshot {
+            snapshot_id: "snap-xp-1".to_owned(),
+            case_id: case_id.clone(),
+            investigation_id: invg_id,
+            collected_at: collected,
+            collector_source: anviksha_core::SourceReference::new(
+                anviksha_core::SourceId::new("reddit-public").expect("sid"),
+                "Reddit",
+                anviksha_core::SourceLocator::url("https://www.reddit.com/user/alice_sec")
+                    .expect("url"),
+                DataOrigin::PublicWeb,
+            )
+            .expect("src"),
+            target_locator: anviksha_core::SourceLocator::url(
+                "https://www.reddit.com/user/alice_sec",
+            )
+            .expect("url"),
+            status: anviksha_core::FindingStatus::Observed,
+            confidence: ConfidenceAssessment::new(ConfidenceLevel::Medium, "Snapshot capture")
+                .expect("conf"),
+            evidence: ev_ref("ev-xp-4", '4'),
+            posts: vec![],
+            comments: vec![],
+            revisions: vec![],
+            media_references: vec![],
+            historical_records: vec![anviksha_core::HistoricalActivity {
+                case_id: case_id.clone(),
+                subject_id: "t3_missing".to_owned(),
+                platform: "reddit".to_owned(),
+                account: None,
+                integrity_state: anviksha_core::HistoricalIntegrityState::NoLongerVisible {
+                    last_observed_at: ts("2026-12-10T00:00:00Z"),
+                    first_detected_missing_at: Some(ts("2026-12-12T11:00:00Z")),
+                    explanation: "Not returned in public listing".to_owned(),
+                },
+                revisions: vec![],
+                snapshot_ids: vec!["snap-xp-1".to_owned()],
+                first_observed_at: Some(ts("2026-12-09T00:00:00Z")),
+                last_successfully_observed_at: Some(ts("2026-12-10T00:00:00Z")),
+                first_detected_missing_at: Some(ts("2026-12-12T11:00:00Z")),
+                confirmed_deleted_at: None,
+                imported_from_authorized_evidence: false,
+                collected_at: collected,
+                source: anviksha_core::SourceReference::new(
+                    anviksha_core::SourceId::new("reddit-public").expect("sid"),
+                    "Reddit",
+                    anviksha_core::SourceLocator::url(
+                        "https://www.reddit.com/r/osint/comments/t3_missing",
+                    )
+                    .expect("url"),
+                    DataOrigin::PublicWeb,
+                )
+                .expect("src"),
+                evidence: ev_ref("ev-xp-4", '4'),
+                confidence: ConfidenceAssessment::new(ConfidenceLevel::Low, "Missing check")
+                    .expect("conf"),
+                status: anviksha_core::FindingStatus::Observed,
+            }],
+            completeness: None,
+        };
+
+        let out = CrossPlatformExtractor::extract(&case_id, &[f_bsky, f_github, f_import], &[snap])
+            .expect("extraction succeeds");
+        assert!(!out.entities.is_empty());
+        assert!(!out.structural_relationships.is_empty());
+
+        let pol = policy();
+        let ctx = access_ctx(InvestigatorRole::Analyst, &["case-xplat"]);
+        let assessments = CorrelationEngine::new()
+            .correlate_case(Some(&ctx), &pol, &case_id, &out.entities, collected)
+            .expect("correlation succeeds");
+        // GitHub + Authorized Import share corroborated verified email across 2 independent evidence files -> STRONG_EVIDENCE
+        assert!(assessments
+            .iter()
+            .any(|a| a.classification == CorrelationClassification::StrongEvidence));
+
+        let tl = UnifiedTimelineBuilder::build(&case_id, out.timeline_events).expect("timeline");
+        assert_eq!(tl.confirmed_deletion_count, 0);
+        assert_eq!(tl.no_longer_visible_count, 1);
     }
 }

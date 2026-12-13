@@ -20,6 +20,7 @@
 
 pub mod engine;
 pub mod error;
+pub mod intel_service;
 pub mod request;
 pub mod ssrf;
 
@@ -27,6 +28,10 @@ pub use engine::{
     ConnectorExecutionReport, ConnectorRunState, InvestigationEngine, InvestigationOutcome,
 };
 pub use error::{EngineError, EngineResult};
+pub use intel_service::{
+    CorrelationRunSummary, CrossPlatformQueryKind, CrossPlatformQueryResult, EntityDetail,
+    RelationshipDetail,
+};
 pub use request::{
     CollectionLimits, DeepInvestigationRequest, InvestigationRequest, InvestigationScope,
     MAX_BOUNDED_CONCURRENCY, MAX_BOUNDED_CONNECTORS,
@@ -2233,5 +2238,454 @@ mod tests {
         ));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn engine_correlates_vault_evidence_reviews_safely_and_detects_tampering() {
+        use anviksha_connectors::EvidenceImportConnector;
+        use anviksha_intel::{EntityType, RelationshipReviewState};
+
+        let dir =
+            std::env::temp_dir().join(format!("anviksha_engine_p21_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_dir = dir.join("db");
+        let vault_dir = dir.join("vault");
+        std::fs::create_dir_all(&db_dir).expect("db dir");
+        std::fs::create_dir_all(&vault_dir).expect("vault dir");
+
+        let db_url = format!("sqlite://{}", db_dir.join("p21.db").display());
+        let db_cfg = DatabaseConfig::from_url(&db_url, None).expect("db cfg");
+        let pool = DatabasePool::connect(
+            &db_cfg,
+            false,
+            StoragePoolConfig::for_backend(DatabaseBackend::Sqlite),
+        )
+        .await
+        .expect("pool");
+        pool.migrate().await.expect("migrate");
+
+        let storage_cfg =
+            EvidenceStorageConfig::new(vault_dir.to_string_lossy(), 4 * 1024 * 1024).expect("cfg");
+        let vault = EvidenceVault::new(&storage_cfg).expect("vault");
+
+        let analyst = InvestigatorIdentity::new(
+            InvestigatorId::new("inv-p21-analyst").expect("id"),
+            "p21_analyst",
+            Some("Analyst"),
+            InvestigatorRole::Analyst,
+            true,
+        )
+        .expect("inv");
+        let auditor = InvestigatorIdentity::new(
+            InvestigatorId::new("inv-p21-auditor").expect("id"),
+            "p21_auditor",
+            Some("Auditor"),
+            InvestigatorRole::Auditor,
+            true,
+        )
+        .expect("auditor");
+
+        let now = Timestamp::parse_utc_rfc3339("2026-12-12T15:00:00Z").expect("ts");
+        InvestigatorRepository::create(&pool, &analyst, now)
+            .await
+            .expect("create analyst");
+        InvestigatorRepository::create(&pool, &auditor, now)
+            .await
+            .expect("create auditor");
+
+        let case_a = CaseIdentity::new(
+            CaseId::new("case-p21-eng").expect("case"),
+            "CASE-P21",
+            "Cross-Platform Intel Test",
+            analyst.id().clone(),
+            CaseStatus::Active,
+            now,
+        )
+        .expect("case");
+        let case_other = CaseIdentity::new(
+            CaseId::new("case-p21-other").expect("case"),
+            "CASE-P21-B",
+            "Other Case",
+            analyst.id().clone(),
+            CaseStatus::Active,
+            now,
+        )
+        .expect("case b");
+        CaseRepository::create(&pool, &case_a)
+            .await
+            .expect("create case a");
+        CaseRepository::create(&pool, &case_other)
+            .await
+            .expect("create case b");
+
+        let analyst_ctx = AccessContext::new(
+            AuthenticatedActor::from_identity(analyst.clone()),
+            AuthenticationOutcome::Authenticated,
+            vec![case_a.id().clone()],
+            RequestOrigin::Api,
+            now,
+        );
+        let auditor_ctx = AccessContext::new(
+            AuthenticatedActor::from_identity(auditor.clone()),
+            AuthenticationOutcome::Authenticated,
+            vec![case_a.id().clone()],
+            RequestOrigin::Api,
+            now,
+        );
+
+        let invg_id = InvestigationId::new("invg-p21-1").expect("invg");
+        let invg = anviksha_core::InvestigationIdentity::new(
+            invg_id.clone(),
+            case_a.id().clone(),
+            anviksha_core::InvestigationMode::DeepSearch,
+            analyst.id().clone(),
+            now,
+        );
+        InvestigationRepository::create(&pool, &invg)
+            .await
+            .expect("invg");
+
+        let mut ledger = CustodyLedger::new();
+        let make_finding = |idx: usize,
+                            src_id: &str,
+                            src_name: &str,
+                            url: &str,
+                            handle: &str,
+                            origin: DataOrigin,
+                            email: Option<&str>| {
+            let mut attrs = vec![
+                anviksha_core::FindingAttribute::new(
+                    "username",
+                    anviksha_core::AttributeValue::Text(handle.to_owned()),
+                )
+                .expect("attr"),
+                anviksha_core::FindingAttribute::new(
+                    "profile_url",
+                    anviksha_core::AttributeValue::Text(url.to_owned()),
+                )
+                .expect("attr"),
+            ];
+            if let Some(em) = email {
+                attrs.push(
+                    anviksha_core::FindingAttribute::new(
+                        "verified_email",
+                        anviksha_core::AttributeValue::Text(em.to_owned()),
+                    )
+                    .expect("attr"),
+                );
+            }
+            let sha_hex: String = std::iter::repeat_n(
+                char::from_digit((idx % 9) as u32 + 1, 10).unwrap_or('1'),
+                64,
+            )
+            .collect();
+            let sha = anviksha_core::Sha256Digest::parse(&sha_hex).expect("sha");
+            let ev_id = anviksha_core::EvidenceId::new(format!("ev-p21-{idx}")).expect("ev id");
+            let ev_ref = anviksha_core::EvidenceReference::captured(
+                ev_id,
+                sha,
+                128,
+                Some("application/json"),
+                None,
+            )
+            .expect("ev ref");
+            (
+                ev_ref.clone(),
+                anviksha_core::Finding::try_new(anviksha_core::FindingSpec {
+                    id: anviksha_core::FindingId::new(format!("fnd-p21-{idx}")).expect("fid"),
+                    case_id: case_a.id().clone(),
+                    finding_type: FindingType::Profile,
+                    source: SourceReference::new(
+                        SourceId::new(src_id).expect("sid"),
+                        src_name,
+                        SourceLocator::url(url).expect("url"),
+                        origin,
+                    )
+                    .expect("src"),
+                    collection: anviksha_core::CollectionMetadata::new(
+                        now,
+                        analyst.id().clone(),
+                        invg_id.clone(),
+                        anviksha_core::InvestigationMode::DeepSearch,
+                        SourceTimestamp::unavailable(
+                            TimestampUnavailableReason::NotExposedBySource,
+                        ),
+                        "0.1.0",
+                    )
+                    .expect("col"),
+                    confidence: ConfidenceAssessment::new(
+                        ConfidenceLevel::High,
+                        "Captured profile",
+                    )
+                    .expect("conf"),
+                    evidence: ev_ref,
+                    status: FindingStatus::Observed,
+                    severity: SeverityLevel::Informational,
+                    payload: anviksha_core::FindingPayload::Present {
+                        summary: format!("Captured {src_name} profile"),
+                        attributes: attrs,
+                    },
+                })
+                .expect("finding"),
+            )
+        };
+
+        // Create 2 vaulted findings (with real SHA-256 blobs in EvidenceVault) across GitHub & Bluesky.
+        let mut reg = ConnectorRegistry::new();
+        let _ = reg.register(Arc::new(
+            EvidenceImportConnector::new(pool.clone()).expect("import conn"),
+        ));
+        let engine = InvestigationEngine::new(
+            pool.clone(),
+            vault.clone(),
+            Arc::new(reg),
+            PolicyEngine::new(AppEnvironment::Production),
+            OutboundNetworkPolicy::public_internet_strict(),
+        );
+
+        let f1 = make_finding(
+            1,
+            "bluesky-public",
+            "Bluesky",
+            "https://bsky.app/profile/sam_dev.bsky.social",
+            "sam_dev",
+            DataOrigin::PublicWeb,
+            Some("sam@example.org"),
+        );
+        let f2 = make_finding(
+            2,
+            "github-public",
+            "GitHub",
+            "https://github.com/sam_dev",
+            "sam_dev",
+            DataOrigin::PublicWeb,
+            Some("sam@example.org"),
+        );
+
+        // Ingest actual JSON blobs into EvidenceVault matching their digests!
+        for (idx, (_ev, fnd)) in [&f1, &f2].iter().enumerate() {
+            let blob = serde_json::json!({
+                "connector_id": fnd.source().source_id().as_str(),
+                "status": "OBSERVED",
+                "structured_payload": serde_json::Value::Null
+            })
+            .to_string();
+            let prov = vault
+                .ingest_stream(
+                    &pool,
+                    &mut ledger,
+                    anviksha_evidence::EvidenceIngestionSpec {
+                        evidence_id: fnd.evidence().evidence_id().clone(),
+                        case_id: case_a.id().clone(),
+                        original_filename: anviksha_evidence::OriginalFilename::new(format!(
+                            "snap_{idx}.json"
+                        ))
+                        .expect("fname"),
+                        media_type: Some("application/json".to_owned()),
+                        source_locator: Some(fnd.source().locator().clone()),
+                        collected_at: now,
+                        source_timestamp: SourceTimestamp::unavailable(
+                            TimestampUnavailableReason::NotExposedBySource,
+                        ),
+                        collector_id: analyst.id().clone(),
+                        collection_method: anviksha_evidence::CollectionMethod::HttpCapture,
+                        origin: anviksha_evidence::EvidenceSourceOrigin::PublicWeb,
+                        parent_evidence_id: None,
+                        notes: None,
+                    },
+                    std::io::Cursor::new(blob.as_bytes()),
+                    anviksha_evidence::EmptyPayloadPolicy::Reject,
+                    RequestOrigin::Api,
+                    anviksha_evidence::CustodyEventId::new(format!("ce-seed-{idx}")).expect("ce"),
+                )
+                .await
+                .expect("ingest vault");
+            let rebuilt = anviksha_core::Finding::try_new(anviksha_core::FindingSpec {
+                id: fnd.id().clone(),
+                case_id: fnd.case_id().clone(),
+                finding_type: fnd.finding_type().clone(),
+                source: fnd.source().clone(),
+                collection: fnd.collection().clone(),
+                confidence: fnd.confidence().clone(),
+                evidence: anviksha_core::EvidenceReference::captured(
+                    fnd.evidence().evidence_id().clone(),
+                    prov.sha256,
+                    prov.byte_len,
+                    Some("application/json"),
+                    None,
+                )
+                .expect("ev"),
+                status: fnd.status(),
+                severity: fnd.severity(),
+                payload: fnd.payload().clone(),
+            })
+            .expect("rebuilt");
+            FindingRepository::create(&pool, &rebuilt)
+                .await
+                .expect("store finding");
+        }
+
+        // Auditor is denied correlate_case_intelligence (requires FindingManage).
+        assert!(matches!(
+            engine
+                .correlate_case_intelligence(Some(&auditor_ctx), &mut ledger, case_a.id(), now)
+                .await,
+            Err(EngineError::AuthorizationDenied(_))
+        ));
+        // Cross-case denied cleanly.
+        assert!(matches!(
+            engine
+                .correlate_case_intelligence(Some(&analyst_ctx), &mut ledger, case_other.id(), now)
+                .await,
+            Err(EngineError::AuthorizationDenied(_))
+        ));
+
+        let summary = engine
+            .correlate_case_intelligence(Some(&analyst_ctx), &mut ledger, case_a.id(), now)
+            .await
+            .expect("correlation succeeds");
+        assert!(summary.entities_persisted >= 2);
+        assert!(summary.relationships_persisted >= 1);
+
+        // Auditor CAN read case entities and relationships (`Permission::FindingView`).
+        let profiles = engine
+            .list_case_entities(
+                Some(&auditor_ctx),
+                case_a.id(),
+                Some(EntityType::SocialProfile),
+                50,
+                0,
+            )
+            .await
+            .expect("auditor reads entities");
+        assert_eq!(profiles.len(), 2);
+
+        let rels = engine
+            .list_case_relationships(Some(&auditor_ctx), case_a.id(), None, None, false, 50, 0)
+            .await
+            .expect("list rels");
+        assert!(!rels.is_empty());
+        let target_rel = &rels[0];
+        assert_eq!(
+            target_rel.review_state(),
+            RelationshipReviewState::Suggested
+        );
+
+        // Auditor CANNOT submit a review decision.
+        assert!(matches!(
+            engine
+                .review_relationship(
+                    Some(&auditor_ctx),
+                    case_a.id(),
+                    target_rel.id(),
+                    RelationshipReviewState::Rejected,
+                    target_rel.version(),
+                    "Auditor attempt",
+                    now,
+                )
+                .await,
+            Err(EngineError::AuthorizationDenied(_))
+        ));
+
+        // Analyst rejects relationship -> version advances; stale version returns VersionConflict;
+        // re-correlating preserves REJECTED state.
+        let reviewed = engine
+            .review_relationship(
+                Some(&analyst_ctx),
+                case_a.id(),
+                target_rel.id(),
+                RelationshipReviewState::Rejected,
+                target_rel.version(),
+                "Reviewed and rejected coincidental match",
+                now,
+            )
+            .await
+            .expect("review succeeds");
+        assert_eq!(reviewed.review_state(), RelationshipReviewState::Rejected);
+        assert_eq!(reviewed.version(), target_rel.version() + 1);
+
+        let stale = engine
+            .review_relationship(
+                Some(&analyst_ctx),
+                case_a.id(),
+                target_rel.id(),
+                RelationshipReviewState::Accepted,
+                target_rel.version(),
+                "Stale accept",
+                now,
+            )
+            .await
+            .expect_err("stale rejected");
+        assert!(matches!(
+            stale,
+            EngineError::StorageFailed(anviksha_storage::StorageError::VersionConflict { .. })
+        ));
+
+        let rerun = engine
+            .correlate_case_intelligence(
+                Some(&analyst_ctx),
+                &mut ledger,
+                case_a.id(),
+                Timestamp::parse_utc_rfc3339("2026-12-13T01:00:00Z").expect("ts"),
+            )
+            .await
+            .expect("rerun succeeds");
+        assert!(rerun.rejected_preserved_count >= 1);
+
+        let query_res = engine
+            .query_cross_platform(
+                Some(&auditor_ctx),
+                &mut ledger,
+                case_a.id(),
+                CrossPlatformQueryKind::ProfilesByUsername {
+                    username: "sam_dev".to_owned(),
+                },
+            )
+            .await
+            .expect("query succeeds");
+        assert!(!query_res.entities.is_empty());
+
+        let timeline = engine
+            .build_unified_case_timeline(Some(&auditor_ctx), &mut ledger, case_a.id())
+            .await
+            .expect("timeline succeeds");
+        assert!(!timeline.events.is_empty());
+        assert!(timeline.unavailable_timestamp_count >= 1);
+
+        // Tamper with vaulted file -> correlation MUST fail closed with EvidenceFailed(IntegrityMismatch).
+        let stored_blob = vault_dir
+            .join("cases")
+            .join(case_a.id().as_str())
+            .join("objects")
+            .join("ev-p21-1.evd");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&stored_blob, std::fs::Permissions::from_mode(0o644));
+        }
+        let mut bytes = std::fs::read(&stored_blob).expect("read blob");
+        bytes[0] ^= 0xFF;
+        std::fs::write(&stored_blob, bytes).expect("tamper blob");
+
+        let tamper_err = engine
+            .correlate_case_intelligence(
+                Some(&analyst_ctx),
+                &mut ledger,
+                case_a.id(),
+                Timestamp::parse_utc_rfc3339("2026-12-13T02:00:00Z").expect("ts"),
+            )
+            .await
+            .expect_err("tampered evidence must fail closed");
+        assert!(
+            matches!(
+                tamper_err,
+                EngineError::EvidenceFailed(
+                    anviksha_evidence::EvidenceError::IntegrityMismatch { .. }
+                )
+            ),
+            "unexpected tamper error: {tamper_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

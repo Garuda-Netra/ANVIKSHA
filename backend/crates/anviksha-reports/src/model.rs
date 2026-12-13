@@ -9,7 +9,7 @@ use anviksha_core::{
     Timestamp,
 };
 use anviksha_engine::{ConnectorExecutionReport, ConnectorRunState};
-use anviksha_intel::IntelRelationship;
+use anviksha_intel::{IntelEntity, IntelRelationship, RelationshipReviewState, UnifiedTimeline};
 use anviksha_security::{AccessContext, AuthorizationRequest, Permission, PolicyEngine};
 use serde::Serialize;
 
@@ -176,12 +176,63 @@ pub struct EvidenceManifestEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReportedEntitySummary {
+    pub entity_id: String,
+    pub entity_type: &'static str,
+    pub redacted_label: String,
+    pub source_platforms: Vec<String>,
+    pub organizations: Vec<String>,
+    pub classification: &'static str,
+    pub confidence_level: &'static str,
+    pub evidence_ids: Vec<String>,
+    pub first_observed: Option<String>,
+    pub last_observed: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct RelationshipReviewBreakdown {
+    pub accepted_count: usize,
+    pub suggested_count: usize,
+    pub rejected_count: usize,
+    pub needs_review_count: usize,
+    pub unresolved_conflict_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReportedConflictSummary {
+    pub relationship_id: String,
+    pub conflict_kind: String,
+    pub redacted_detail: String,
+    pub review_state: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReportedUnifiedTimelineEntry {
+    pub event_id: String,
+    pub kind: &'static str,
+    pub origin_category: &'static str,
+    pub platform: String,
+    pub source_timestamp_utc: Option<String>,
+    pub collected_at: String,
+    pub confirmed_deletion: bool,
+    pub historical_state: Option<String>,
+    pub origin_classification: &'static str,
+    pub evidence_ids: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReportedRelationship {
     pub relationship_id: String,
     pub relationship_type: &'static str,
     pub source_entity_id: String,
     pub target_entity_id: String,
     pub classification: &'static str,
+    pub score: u8,
+    pub review_state: &'static str,
+    pub source_platforms: Vec<String>,
+    pub conflicts_count: usize,
+    pub decisions_count: usize,
     pub confidence_level: &'static str,
     pub origin_classification: &'static str,
     pub evidence_ids: Vec<String>,
@@ -206,8 +257,12 @@ pub struct InvestigationReport {
     pub investigation_summary: InvestigationSummary,
     pub findings: Vec<ReportedFinding>,
     pub evidence_manifest: Vec<EvidenceManifestEntry>,
+    pub entity_summaries: Vec<ReportedEntitySummary>,
     pub relationships: Vec<ReportedRelationship>,
+    pub relationship_review_breakdown: RelationshipReviewBreakdown,
+    pub unresolved_conflicts: Vec<ReportedConflictSummary>,
     pub timeline: Vec<TimelineEntry>,
+    pub unified_timeline: Vec<ReportedUnifiedTimelineEntry>,
     pub connector_summaries: Vec<ReportedConnectorSummary>,
     pub limitations_and_gaps: Vec<String>,
 }
@@ -242,6 +297,16 @@ impl ReportBuilder {
         access_ctx: Option<&AccessContext>,
         policy: &PolicyEngine,
         req: ReportBuildRequest<'_>,
+    ) -> ReportResult<InvestigationReport> {
+        Self::build_with_intelligence(access_ctx, policy, req, &[], None)
+    }
+
+    pub fn build_with_intelligence(
+        access_ctx: Option<&AccessContext>,
+        policy: &PolicyEngine,
+        req: ReportBuildRequest<'_>,
+        intel_entities: &[IntelEntity],
+        unified_timeline: Option<&UnifiedTimeline>,
     ) -> ReportResult<InvestigationReport> {
         if req.report_version == 0 {
             return Err(ReportError::InvalidInput {
@@ -312,6 +377,22 @@ impl ReportBuilder {
                 return Err(ReportError::CrossCaseBoundaryViolation {
                     expected_case: case_id.as_str().to_owned(),
                     actual_case: r.case_id().as_str().to_owned(),
+                });
+            }
+        }
+        for e in intel_entities {
+            if e.case_id() != &case_id {
+                return Err(ReportError::CrossCaseBoundaryViolation {
+                    expected_case: case_id.as_str().to_owned(),
+                    actual_case: e.case_id().as_str().to_owned(),
+                });
+            }
+        }
+        if let Some(ut) = unified_timeline {
+            if ut.case_id != case_id {
+                return Err(ReportError::CrossCaseBoundaryViolation {
+                    expected_case: case_id.as_str().to_owned(),
+                    actual_case: ut.case_id.as_str().to_owned(),
                 });
             }
         }
@@ -453,11 +534,50 @@ impl ReportBuilder {
             });
         }
 
+        // Entity summaries sorted deterministically by entity_id.
+        let mut sorted_entities: Vec<&IntelEntity> = intel_entities.iter().collect();
+        sorted_entities.sort_by(|a, b| a.id().cmp(b.id()));
+        let mut entity_summaries = Vec::with_capacity(sorted_entities.len());
+        for ent in sorted_entities {
+            let class = ent.classification();
+            let origin_class = classification_label(class);
+            if matches!(class, EvidenceClassification::AuthorizedPrivate) {
+                contains_authorized_private = true;
+            } else {
+                contains_public_osint = true;
+            }
+            for ev in ent.evidence_refs() {
+                register_evidence_in_manifest(&mut manifest_map, ev, origin_class);
+            }
+            entity_summaries.push(ReportedEntitySummary {
+                entity_id: ent.id().as_str().to_owned(),
+                entity_type: ent.entity_type().as_str(),
+                redacted_label: ent.value().redacted_descriptor(),
+                source_platforms: ent.source_platforms().to_vec(),
+                organizations: ent
+                    .organizations()
+                    .iter()
+                    .map(|o| redact_sensitive_text(o))
+                    .collect(),
+                classification: origin_class,
+                confidence_level: ent.confidence().level().as_str(),
+                evidence_ids: ent
+                    .evidence_refs()
+                    .iter()
+                    .map(|e| e.evidence_id().as_str().to_owned())
+                    .collect(),
+                first_observed: ent.first_observed().map(|t| t.to_rfc3339()),
+                last_observed: ent.last_observed().map(|t| t.to_rfc3339()),
+            });
+        }
+
         // Sort relationships deterministically by RelationshipId.
         let mut sorted_rels: Vec<&IntelRelationship> = req.relationships.iter().collect();
         sorted_rels.sort_by(|a, b| a.id().cmp(b.id()));
 
         let mut reported_rels = Vec::with_capacity(sorted_rels.len());
+        let mut breakdown = RelationshipReviewBreakdown::default();
+        let mut unresolved_conflicts = Vec::new();
         for rel in sorted_rels {
             let class = rel.evidence_classification();
             let origin_class = classification_label(class);
@@ -469,12 +589,37 @@ impl ReportBuilder {
             for ev in rel.evidence_refs() {
                 register_evidence_in_manifest(&mut manifest_map, ev, origin_class);
             }
+            match rel.review_state() {
+                RelationshipReviewState::Accepted => breakdown.accepted_count += 1,
+                RelationshipReviewState::Suggested => breakdown.suggested_count += 1,
+                RelationshipReviewState::Rejected => breakdown.rejected_count += 1,
+                RelationshipReviewState::NeedsReview => breakdown.needs_review_count += 1,
+            }
+            if !rel.conflicts().is_empty()
+                && rel.review_state() != RelationshipReviewState::Rejected
+            {
+                breakdown.unresolved_conflict_count += rel.conflicts().len();
+                any_gaps_or_restrictions = true;
+                for c in rel.conflicts() {
+                    unresolved_conflicts.push(ReportedConflictSummary {
+                        relationship_id: rel.id().as_str().to_owned(),
+                        conflict_kind: format!("{:?}", c.kind),
+                        redacted_detail: redact_sensitive_text(&c.redacted_detail),
+                        review_state: rel.review_state().as_str(),
+                    });
+                }
+            }
             reported_rels.push(ReportedRelationship {
                 relationship_id: rel.id().as_str().to_owned(),
                 relationship_type: rel.relationship_type().as_str(),
                 source_entity_id: rel.source_entity_id().as_str().to_owned(),
                 target_entity_id: rel.target_entity_id().as_str().to_owned(),
                 classification: rel.classification().as_str(),
+                score: rel.score().value(),
+                review_state: rel.review_state().as_str(),
+                source_platforms: rel.source_platforms().to_vec(),
+                conflicts_count: rel.conflicts().len(),
+                decisions_count: rel.decisions().len(),
                 confidence_level: rel.confidence().level().as_str(),
                 origin_classification: origin_class,
                 evidence_ids: rel
@@ -484,6 +629,42 @@ impl ReportBuilder {
                     .collect(),
                 explanation: redact_sensitive_text(rel.explanation()),
             });
+        }
+
+        let mut reported_unified_timeline = Vec::new();
+        if let Some(ut) = unified_timeline {
+            for ev in &ut.events {
+                let class = ev.classification();
+                let origin_class = classification_label(class);
+                let redact_private = matches!(class, EvidenceClassification::AuthorizedPrivate)
+                    && (req.redaction_policy == RedactionPolicy::Strict || !has_evidence_view);
+                let src_utc = match &ev.source_timestamp {
+                    SourceTimestamp::Available { timestamp, .. } => Some(timestamp.to_rfc3339()),
+                    SourceTimestamp::Unavailable { .. } => None,
+                };
+                reported_unified_timeline.push(ReportedUnifiedTimelineEntry {
+                    event_id: ev.event_id.clone(),
+                    kind: ev.kind.as_str(),
+                    origin_category: ev.origin_category.as_str(),
+                    platform: ev.platform.clone(),
+                    source_timestamp_utc: src_utc,
+                    collected_at: ev.collected_at.to_rfc3339(),
+                    confirmed_deletion: ev.confirmed_deletion,
+                    historical_state: ev.historical_state.clone(),
+                    origin_classification: origin_class,
+                    evidence_ids: ev
+                        .evidence_refs
+                        .iter()
+                        .map(|r| r.evidence_id().as_str().to_owned())
+                        .collect(),
+                    summary: if redact_private {
+                        "[REDACTED: Authorized private timeline detail suppressed under privacy policy]"
+                            .to_owned()
+                    } else {
+                        redact_sensitive_text(&ev.summary)
+                    },
+                });
+            }
         }
 
         // Connector summaries sorted deterministically by connector_id.
@@ -609,8 +790,12 @@ impl ReportBuilder {
             },
             findings: reported_findings,
             evidence_manifest: manifest_map.into_values().collect(),
+            entity_summaries,
             relationships: reported_rels,
+            relationship_review_breakdown: breakdown,
+            unresolved_conflicts,
             timeline,
+            unified_timeline: reported_unified_timeline,
             connector_summaries,
             limitations_and_gaps,
         })

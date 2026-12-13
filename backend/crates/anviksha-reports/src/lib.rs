@@ -29,9 +29,10 @@ pub use export::{
 };
 pub use model::{
     redact_sensitive_text, CaseSummary, EvidenceManifestEntry, InvestigationReport,
-    InvestigationSummary, RedactionPolicy, ReportBuildRequest, ReportBuilder, ReportId,
-    ReportMetadata, ReportStatus, ReportedConnectorSummary, ReportedFinding, ReportedRelationship,
-    INTEGRITY_DISCLAIMER, REPORT_SCHEMA_VERSION,
+    InvestigationSummary, RedactionPolicy, RelationshipReviewBreakdown, ReportBuildRequest,
+    ReportBuilder, ReportId, ReportMetadata, ReportStatus, ReportedConflictSummary,
+    ReportedConnectorSummary, ReportedEntitySummary, ReportedFinding, ReportedRelationship,
+    ReportedUnifiedTimelineEntry, INTEGRITY_DISCLAIMER, REPORT_SCHEMA_VERSION,
 };
 pub use timeline::{DeletionObservation, TimelineBuilder, TimelineEntry, TimelineObservationInput};
 
@@ -906,5 +907,157 @@ mod tests {
             verify_report_digest(&tampered),
             Err(ReportError::IntegrityVerificationFailed { .. })
         ));
+    }
+
+    #[test]
+    fn report_includes_review_breakdown_conflicts_entities_and_unified_timeline() {
+        use anviksha_intel::{
+            ConflictIndicator, ConflictKind, CorrelationScore, EntitySpec, EntityValue,
+            IntelEntity, RelationshipReviewState, TimelineEventKind, TimelineEventOriginCategory,
+            UnifiedTimelineBuilder, UnifiedTimelineEvent,
+        };
+
+        let pol = policy();
+        let analyst = access_ctx(InvestigatorRole::Analyst, &["case-rep-p21"]);
+        let case_a = case_identity("case-rep-p21", "Intel Report Case");
+        let inv_a = investigation_identity(
+            "case-rep-p21",
+            "invg-rep-p21",
+            InvestigationStatus::Completed,
+        );
+        let now = ts("2026-12-12T12:00:00Z");
+
+        let ev = EvidenceReference::captured(
+            EvidenceId::new("ev-rep-p21").expect("ev"),
+            sha('5'),
+            256,
+            Some("application/json"),
+            None,
+        )
+        .expect("ev ref");
+
+        let e1 = IntelEntity::try_new(EntitySpec {
+            id: EntityId::new("ent-r1").expect("id"),
+            case_id: case_a.id().clone(),
+            value: EntityValue::social_profile(
+                "Bluesky",
+                "alice_bsky",
+                None,
+                "https://bsky.app/profile/alice_bsky",
+                vec![],
+                None,
+                vec![],
+            )
+            .expect("profile"),
+            first_observed: None,
+            last_observed: None,
+            evidence_refs: vec![ev.clone()],
+            data_origin: DataOrigin::PublicWeb,
+            confidence: ConfidenceAssessment::new(ConfidenceLevel::High, "Observed").expect("c"),
+        })
+        .expect("ent 1");
+
+        let e2 = IntelEntity::try_new(EntitySpec {
+            id: EntityId::new("ent-r2").expect("id"),
+            case_id: case_a.id().clone(),
+            value: EntityValue::email("private_secret@example.org").expect("email"),
+            first_observed: None,
+            last_observed: None,
+            evidence_refs: vec![ev.clone()],
+            data_origin: DataOrigin::AccountOwnerExport,
+            confidence: ConfidenceAssessment::new(ConfidenceLevel::High, "Export").expect("c"),
+        })
+        .expect("ent 2");
+
+        let rel_accepted = IntelRelationship::try_new(RelationshipSpec {
+            id: RelationshipId::new("rel-acc-1").expect("rid"),
+            case_id: case_a.id().clone(),
+            relationship_type: RelationshipType::ProfilesShareObservedAttribute,
+            source_entity_id: e1.id().clone(),
+            target_entity_id: e2.id().clone(),
+            evidence_refs: vec![ev.clone()],
+            confidence: ConfidenceAssessment::new(ConfidenceLevel::Medium, "Confirmed").expect("c"),
+            classification: CorrelationClassification::ConflictingEvidence,
+            observed_at: SourceTimestamp::unavailable(
+                TimestampUnavailableReason::NotExposedBySource,
+            ),
+            data_origins: vec![DataOrigin::PublicWeb],
+            explanation: "Potential link with unresolved conflict <script>alert(1)</script>"
+                .to_owned(),
+        })
+        .expect("rel")
+        .with_correlation_details(
+            CorrelationScore::new(40),
+            vec![],
+            vec![ConflictIndicator {
+                kind: ConflictKind::DisjointVerifiedEmails,
+                redacted_detail: std::borrow::Cow::Borrowed("Verified emails differ"),
+            }],
+        )
+        .with_persisted_review(RelationshipReviewState::NeedsReview, 2, vec![]);
+
+        let ut = UnifiedTimelineBuilder::build(
+            case_a.id(),
+            vec![UnifiedTimelineEvent {
+                event_id: "tl-ev-1".to_owned(),
+                case_id: case_a.id().clone(),
+                kind: TimelineEventKind::ContentNoLongerVisible,
+                origin_category: TimelineEventOriginCategory::SourceActivity,
+                platform: "bluesky".to_owned(),
+                actor_ref: None,
+                source_url: None,
+                source_timestamp: SourceTimestamp::unavailable(
+                    TimestampUnavailableReason::NotExposedBySource,
+                ),
+                collected_at: now,
+                confirmed_deletion: false,
+                historical_state: Some("NO_LONGER_VISIBLE".to_owned()),
+                data_origin: DataOrigin::PublicWeb,
+                evidence_refs: vec![ev],
+                related_entity_ids: vec![e1.id().clone()],
+                related_relationship_id: None,
+                summary: "Item no longer visible".to_owned(),
+            }],
+        )
+        .expect("ut");
+
+        let report = ReportBuilder::build_with_intelligence(
+            Some(&analyst),
+            &pol,
+            ReportBuildRequest {
+                report_id: ReportId::new("rep-intel-1").expect("rid"),
+                report_version: 1,
+                generated_at: now,
+                requested_status: ReportStatus::Finalized,
+                redaction_policy: RedactionPolicy::Strict,
+                case: &case_a,
+                investigation: &inv_a,
+                findings: &[],
+                relationships: &[rel_accepted],
+                connector_reports: &[],
+                skipped_connectors: &[],
+                timeline_observations: &[],
+                investigator_notes: &[],
+            },
+            &[e1, e2],
+            Some(&ut),
+        )
+        .expect("build report with intelligence");
+
+        assert_eq!(report.entity_summaries.len(), 2);
+        assert_eq!(report.relationship_review_breakdown.needs_review_count, 1);
+        assert_eq!(report.unresolved_conflicts.len(), 1);
+        assert_eq!(report.unified_timeline.len(), 1);
+        // Never leak raw email in entity redacted_label!
+        assert!(!report.entity_summaries[1]
+            .redacted_label
+            .contains("private_secret"));
+
+        let html_art = ReportExporter::export(Some(&analyst), &pol, &report, ReportFormat::Html)
+            .expect("html");
+        let html_str = String::from_utf8(html_art.bytes).expect("utf8");
+        assert!(!html_str.contains("<script>"));
+        assert!(html_str.contains("Unresolved Conflicting Evidence"));
+        assert!(html_str.contains("Unified Cross-Platform Timeline"));
     }
 }

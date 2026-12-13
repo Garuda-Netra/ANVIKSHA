@@ -147,6 +147,25 @@ fn render_csv(report: &InvestigationReport) -> String {
         );
     }
 
+    for e in &report.entity_summaries {
+        push_csv_row(
+            &mut out,
+            &[
+                "ENTITY",
+                &e.entity_id,
+                e.entity_type,
+                e.confidence_level,
+                &e.redacted_label,
+                e.last_observed.as_deref().unwrap_or("UNAVAILABLE"),
+                "UTC",
+                e.classification,
+                &e.evidence_ids.join(";"),
+                "",
+                &e.source_platforms.join(","),
+            ],
+        );
+    }
+
     for r in &report.relationships {
         push_csv_row(
             &mut out,
@@ -154,7 +173,10 @@ fn render_csv(report: &InvestigationReport) -> String {
                 "RELATIONSHIP",
                 &r.relationship_id,
                 r.relationship_type,
-                r.classification,
+                &format!(
+                    "{} [{} score={}]",
+                    r.classification, r.review_state, r.score
+                ),
                 &format!("{} -> {}", r.source_entity_id, r.target_entity_id),
                 "",
                 "",
@@ -162,6 +184,44 @@ fn render_csv(report: &InvestigationReport) -> String {
                 &r.evidence_ids.join(";"),
                 "",
                 &r.explanation,
+            ],
+        );
+    }
+
+    for c in &report.unresolved_conflicts {
+        push_csv_row(
+            &mut out,
+            &[
+                "UNRESOLVED_CONFLICT",
+                &c.relationship_id,
+                &c.conflict_kind,
+                c.review_state,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                &c.redacted_detail,
+            ],
+        );
+    }
+
+    for u in &report.unified_timeline {
+        push_csv_row(
+            &mut out,
+            &[
+                "UNIFIED_TIMELINE",
+                &u.event_id,
+                u.kind,
+                u.origin_category,
+                &u.platform,
+                u.source_timestamp_utc.as_deref().unwrap_or("UNAVAILABLE"),
+                "UTC",
+                u.origin_classification,
+                &u.evidence_ids.join(";"),
+                "",
+                &u.summary,
             ],
         );
     }
@@ -419,24 +479,92 @@ fn render_html(report: &InvestigationReport) -> String {
     }
     html.push_str("</tbody>\n</table>\n</section>\n");
 
-    // Relationships
-    html.push_str("<section class=\"panel\">\n<h2>Intelligence Relationships</h2>\n<table>\n<thead><tr>\
-                   <th>ID</th><th>Type</th><th>Link</th><th>Classification</th><th>Origin</th><th>Evidence</th><th>Explanation</th>\
-                   </tr></thead>\n<tbody>\n");
+    // Entities
+    if !report.entity_summaries.is_empty() {
+        html.push_str(
+            "<section class=\"panel\">\n<h2>Intelligence Entities</h2>\n<table>\n<thead><tr>\
+             <th>ID</th><th>Type</th><th>Redacted Label</th><th>Platforms</th><th>Origin</th><th>Evidence</th>\
+             </tr></thead>\n<tbody>\n",
+        );
+        for e in &report.entity_summaries {
+            html.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                escape_html(&e.entity_id),
+                escape_html(e.entity_type),
+                escape_html(&e.redacted_label),
+                escape_html(&e.source_platforms.join(", ")),
+                escape_html(e.classification),
+                escape_html(&e.evidence_ids.join(", "))
+            ));
+        }
+        html.push_str("</tbody>\n</table>\n</section>\n");
+    }
+
+    // Relationships & Review Summary
+    html.push_str(&format!(
+        "<section class=\"panel\">\n<h2>Intelligence Relationships</h2>\n\
+         <p><strong>Review Breakdown:</strong> Accepted={}, Suggested={}, Rejected={}, Needs Review={}, Unresolved Conflicts={}</p>\n\
+         <table>\n<thead><tr>\
+         <th>ID</th><th>Type</th><th>Link</th><th>Classification &amp; Review</th><th>Origin</th><th>Evidence</th><th>Explanation</th>\
+         </tr></thead>\n<tbody>\n",
+        report.relationship_review_breakdown.accepted_count,
+        report.relationship_review_breakdown.suggested_count,
+        report.relationship_review_breakdown.rejected_count,
+        report.relationship_review_breakdown.needs_review_count,
+        report.relationship_review_breakdown.unresolved_conflict_count
+    ));
     for r in &report.relationships {
         html.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{} &rarr; {}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+            "<tr><td>{}</td><td>{}</td><td>{} &rarr; {}</td><td>{} <span class=\"badge\">{}</span> (score={}/100)</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
             escape_html(&r.relationship_id),
             escape_html(r.relationship_type),
             escape_html(&r.source_entity_id),
             escape_html(&r.target_entity_id),
             escape_html(r.classification),
+            escape_html(r.review_state),
+            r.score,
             escape_html(r.origin_classification),
             escape_html(&r.evidence_ids.join(", ")),
             escape_html(&r.explanation)
         ));
     }
-    html.push_str("</tbody>\n</table>\n</section>\n");
+    html.push_str("</tbody>\n</table>\n");
+    if !report.unresolved_conflicts.is_empty() {
+        html.push_str("<h3>Unresolved Conflicting Evidence</h3>\n<ul>\n");
+        for c in &report.unresolved_conflicts {
+            html.push_str(&format!(
+                "<li><strong>{}</strong> [{} / {}]: {}</li>\n",
+                escape_html(&c.relationship_id),
+                escape_html(&c.conflict_kind),
+                escape_html(c.review_state),
+                escape_html(&c.redacted_detail)
+            ));
+        }
+        html.push_str("</ul>\n");
+    }
+    html.push_str("</section>\n");
+
+    if !report.unified_timeline.is_empty() {
+        html.push_str(
+            "<section class=\"panel\">\n<h2>Unified Cross-Platform Timeline</h2>\n<table>\n<thead><tr>\
+             <th>ID</th><th>Kind</th><th>Category</th><th>Platform</th><th>Source UTC</th><th>Collected UTC</th><th>Confirmed Deletion?</th><th>Summary</th>\
+             </tr></thead>\n<tbody>\n",
+        );
+        for u in &report.unified_timeline {
+            html.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                escape_html(&u.event_id),
+                escape_html(u.kind),
+                escape_html(u.origin_category),
+                escape_html(&u.platform),
+                escape_html(u.source_timestamp_utc.as_deref().unwrap_or("UNAVAILABLE")),
+                escape_html(&u.collected_at),
+                u.confirmed_deletion,
+                escape_html(&u.summary)
+            ));
+        }
+        html.push_str("</tbody>\n</table>\n</section>\n");
+    }
 
     // Timeline
     html.push_str("<section class=\"panel\">\n<h2>Timeline</h2>\n<table>\n<thead><tr>\

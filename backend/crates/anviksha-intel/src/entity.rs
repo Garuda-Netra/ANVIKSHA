@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use anviksha_core::{
     CaseId, ConfidenceAssessment, DataOrigin, EvidenceClassification, EvidenceReference, Timestamp,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::error::{IntelError, IntelResult};
 
@@ -64,7 +65,7 @@ fn validate_non_empty<'a>(
 }
 
 /// Strongly typed unique identifier for an intelligence graph entity.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EntityId(String);
 
 impl EntityId {
@@ -84,7 +85,7 @@ impl fmt::Display for EntityId {
 }
 
 /// Canonical categories of entities supported in the ANVIKSHA intelligence graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum EntityType {
     PersonReference,
     Username,
@@ -122,7 +123,7 @@ impl fmt::Display for EntityType {
 }
 
 /// Typed, validated entity payload whose `Debug` implementation redacts sensitive identifiers.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntityValue {
     /// Pseudonymous case-scoped label (e.g. `Subject-01`), never an unverified legal identity.
     PersonReference {
@@ -380,7 +381,7 @@ pub struct EntitySpec {
 }
 
 /// Validated, case-scoped intelligence entity traceable to supporting evidence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntelEntity {
     id: EntityId,
     case_id: CaseId,
@@ -390,6 +391,31 @@ pub struct IntelEntity {
     evidence_refs: Vec<EvidenceReference>,
     data_origin: DataOrigin,
     confidence: ConfidenceAssessment,
+    #[serde(default)]
+    source_platforms: Vec<String>,
+    #[serde(default)]
+    source_locators: Vec<String>,
+    #[serde(default)]
+    public_identifiers: Vec<String>,
+    #[serde(default)]
+    organizations: Vec<String>,
+}
+
+impl fmt::Debug for IntelEntity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IntelEntity")
+            .field("id", &self.id)
+            .field("case_id", &self.case_id)
+            .field("value", &self.value)
+            .field("first_observed", &self.first_observed)
+            .field("last_observed", &self.last_observed)
+            .field("evidence_ref_count", &self.evidence_refs.len())
+            .field("data_origin", &self.data_origin)
+            .field("source_platforms", &self.source_platforms)
+            .field("source_locator_count", &self.source_locators.len())
+            .field("public_identifier_count", &self.public_identifiers.len())
+            .finish()
+    }
 }
 
 impl IntelEntity {
@@ -410,6 +436,18 @@ impl IntelEntity {
             }
         }
 
+        let mut default_platforms = Vec::new();
+        match &spec.value {
+            EntityValue::SocialProfile { platform, .. }
+            | EntityValue::ContentReference { platform, .. } => {
+                let p = platform.trim().to_ascii_lowercase();
+                if !p.is_empty() {
+                    default_platforms.push(p);
+                }
+            }
+            _ => {}
+        }
+
         Ok(Self {
             id: spec.id,
             case_id: spec.case_id,
@@ -419,7 +457,51 @@ impl IntelEntity {
             evidence_refs: spec.evidence_refs,
             data_origin: spec.data_origin,
             confidence: spec.confidence,
+            source_platforms: default_platforms,
+            source_locators: Vec::new(),
+            public_identifiers: Vec::new(),
+            organizations: Vec::new(),
         })
+    }
+
+    /// Attaches normalized source platforms, original source locators, public non-PII
+    /// identifiers, and observed public organizations, deduplicated cleanly.
+    pub fn with_provenance(
+        mut self,
+        source_platforms: Vec<String>,
+        source_locators: Vec<String>,
+        public_identifiers: Vec<String>,
+        organizations: Vec<String>,
+    ) -> Self {
+        for p in source_platforms {
+            let norm = p.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !self.source_platforms.contains(&norm) {
+                self.source_platforms.push(norm);
+            }
+        }
+        for loc in source_locators {
+            let clean = loc.trim().to_owned();
+            if !clean.is_empty() && !self.source_locators.contains(&clean) {
+                self.source_locators.push(clean);
+            }
+        }
+        for id in public_identifiers {
+            let clean = id.trim().to_owned();
+            // Never accidentally store raw email strings inside public_identifiers.
+            if !clean.is_empty()
+                && !clean.contains('@')
+                && !self.public_identifiers.contains(&clean)
+            {
+                self.public_identifiers.push(clean);
+            }
+        }
+        for org in organizations {
+            let clean = org.trim().to_owned();
+            if !clean.is_empty() && !self.organizations.contains(&clean) {
+                self.organizations.push(clean);
+            }
+        }
+        self
     }
 
     pub fn id(&self) -> &EntityId {
@@ -461,4 +543,56 @@ impl IntelEntity {
     pub fn confidence(&self) -> &ConfidenceAssessment {
         &self.confidence
     }
+
+    pub fn source_platforms(&self) -> &[String] {
+        &self.source_platforms
+    }
+
+    pub fn source_locators(&self) -> &[String] {
+        &self.source_locators
+    }
+
+    pub fn public_identifiers(&self) -> &[String] {
+        &self.public_identifiers
+    }
+
+    pub fn organizations(&self) -> &[String] {
+        &self.organizations
+    }
+}
+
+/// Generates a deterministic, length-bounded entity ID from case, entity kind, and key.
+pub fn deterministic_entity_id(
+    case_id: &CaseId,
+    kind: EntityType,
+    canonical_key: &str,
+) -> IntelResult<EntityId> {
+    let prefix = match kind {
+        EntityType::PersonReference => "person",
+        EntityType::Username => "user",
+        EntityType::Email => "email",
+        EntityType::PhoneNumber => "phone",
+        EntityType::SocialProfile => "profile",
+        EntityType::Domain => "domain",
+        EntityType::IpAddress => "ip",
+        EntityType::Organization => "org",
+        EntityType::ContentReference => "content",
+        EntityType::EvidenceReference => "evidence",
+    };
+    let hash = fnv1a_64_hex(&format!(
+        "{}|{}|{}",
+        case_id.as_str(),
+        kind.as_str(),
+        canonical_key.trim().to_ascii_lowercase()
+    ));
+    EntityId::new(format!("ent-{prefix}-{hash}"))
+}
+
+fn fnv1a_64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }

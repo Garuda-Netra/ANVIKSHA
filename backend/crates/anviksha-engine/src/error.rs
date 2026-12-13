@@ -27,6 +27,7 @@ pub enum EngineError {
     StorageFailed(StorageError),
     EvidenceFailed(EvidenceError),
     ConnectorFailed(ConnectorError),
+    IntelFailed(anviksha_intel::IntelError),
     NotFound {
         entity: &'static str,
     },
@@ -53,6 +54,7 @@ impl fmt::Display for EngineError {
             Self::StorageFailed(err) => write!(f, "storage operation failed: {err}"),
             Self::EvidenceFailed(err) => write!(f, "evidence operation failed: {err}"),
             Self::ConnectorFailed(err) => write!(f, "connector error: {err}"),
+            Self::IntelFailed(err) => write!(f, "intelligence operation failed: {err}"),
             Self::NotFound { entity } => write!(f, "requested {entity} was not found"),
             Self::UnsupportedCapability { capability, reason } => {
                 write!(

@@ -88,6 +88,18 @@ impl InvestigationEngine {
         }
     }
 
+    pub(crate) fn pool(&self) -> &DatabasePool {
+        &self.pool
+    }
+
+    pub(crate) fn vault(&self) -> &EvidenceVault {
+        &self.vault
+    }
+
+    pub(crate) fn policy(&self) -> &PolicyEngine {
+        &self.policy
+    }
+
     /// Lists registered Deep Search connectors and their declared capabilities from the engine registry.
     pub fn deep_capabilities_listing(&self) -> Vec<anviksha_connectors::DeepConnectorListing> {
         self.registry.list_deep()
@@ -1209,6 +1221,37 @@ fn serialize_observation_snapshot(norm: &NormalizedResult) -> String {
         NormalizedPayload::Historical(hist) => {
             serde_json::to_value(hist).unwrap_or_else(|_| json!({ "subject_id": hist.subject_id }))
         }
+        NormalizedPayload::Profile(p) => json!({
+            "kind": "PROFILE",
+            "handle": p.handle,
+            "display_name": p.display_name,
+            "profile_url": p.profile_url.as_ref().map(|u| u.as_str()),
+            "account_id": p.account_id,
+        }),
+        NormalizedPayload::Post(p) => json!({
+            "kind": "POST",
+            "post_url": p.post_url.as_ref().map(|u| u.as_str()),
+            "author_handle": p.author_handle,
+        }),
+        NormalizedPayload::Infrastructure(i) => json!({
+            "kind": "INFRASTRUCTURE",
+            "target": i.target,
+            "cve_id": i.cve_id,
+            "references": i.references.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+        }),
+        NormalizedPayload::EvidenceRecord {
+            sha256,
+            byte_len,
+            data_origin,
+            notes,
+            ..
+        } => json!({
+            "kind": "EVIDENCE_RECORD",
+            "sha256": sha256.as_ref().map(|s| s.as_str()),
+            "byte_len": byte_len,
+            "data_origin": format!("{data_origin:?}"),
+            "notes": notes,
+        }),
         _ => serde_json::Value::Null,
     };
 

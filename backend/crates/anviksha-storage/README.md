@@ -26,10 +26,10 @@ Asynchronous database connectivity, schema migrations, transaction support, and 
 ## 3. Migrations & Schema Differences
 
 Versioned SQL migrations live in:
-- `migrations/sqlite/0001_initial_schema.sql`
-- `migrations/postgres/0001_initial_schema.sql`
+- `migrations/sqlite/0001_initial_schema.sql`, `0002_oidc_identity_and_case_memberships.sql`, `0003_intelligence_graph.sql`
+- `migrations/postgres/0001_initial_schema.sql`, `0002_oidc_identity_and_case_memberships.sql`, `0003_intelligence_graph.sql`
 
-Tables created: `investigators`, `cases`, `investigations`, `evidence_metadata`, `findings`, and `audit_events`.
+Tables created: `investigators`, `cases`, `investigations`, `evidence_metadata`, `findings`, `audit_events`, `investigator_oidc_mappings`, `case_memberships`, `intel_entities`, `intel_entity_evidence`, `intel_relationships`, `intel_relationship_evidence`, `intel_correlation_history`, and `intel_relationship_decisions`.
 
 Key differences between PostgreSQL and SQLite migrations:
 - **Timestamps:** PostgreSQL uses native `TIMESTAMPTZ` (decoded in UTC via `to_char(... AT TIME ZONE 'UTC', ...)`), whereas SQLite stores canonical UTC RFC 3339 `TEXT`.
@@ -53,6 +53,7 @@ Key differences between PostgreSQL and SQLite migrations:
 - **`InvestigationRepository`:** `create`, `get_by_id`, `list_by_case`, `update_status`.
 - **`EvidenceMetadataRepository` & `FindingRepository`:** Persist evidence metadata and findings while preserving separate `collected_at` vs. `source_timestamp` (`Available` with timezone/raw text vs. explicit `Unavailable` reason) and `PublicOsint` vs. `AuthorizedPrivate` origin.
 - **`AuditRepository`:** Strictly append-oriented (`append`, `get_by_id`, `list_by_case`). No update or delete methods exist on the repository API, duplicate `event_id` inserts fail with `DuplicateRecord`, and persistence failures return `StorageError` rather than discarding events.
+- **`IntelGraphRepository`:** Persists `intel_entities`, `intel_entity_evidence`, `intel_relationships`, `intel_relationship_evidence`, `intel_correlation_history`, and `intel_relationship_decisions` inside atomic transactions (`QueryExecutor::Tx` / `begin_tx()`). Composite foreign keys (`(entity_id, case_id)`, `(evidence_id, case_id)`) enforce case isolation in SQL, `upsert_relationship` never resurrects `REJECTED` edges or auto-promotes `SUGGESTED` to `ACCEPTED`, and `apply_review_decision` enforces optimistic `version` concurrency (`StorageError::VersionConflict`).
 
 ---
 
@@ -64,6 +65,5 @@ cargo test -p anviksha-storage
 ```
 
 **Known Limitations:**
-- PostgreSQL integration tests have **not** been runtime-executed in this environment because no PostgreSQL server is installed or running locally.
+- PostgreSQL integration tests have **not** been runtime-executed in this environment because no PostgreSQL server is installed or running locally (`0003_intelligence_graph.sql` PostgreSQL DDL syntax and constraint coverage are validated structurally in tests).
 - Audit event persistence is currently append-oriented in SQL; cryptographic hash-chaining and tamper-evident custody signatures are deferred to future stages.
-- Full evidence file storage, authentication credentials, and connector execution remain deferred.

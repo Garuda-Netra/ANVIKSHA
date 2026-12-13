@@ -229,6 +229,11 @@ impl From<StorageError> for ApiError {
                 code: "DUPLICATE_RECORD",
                 message: "a record with the requested identifier or unique key already exists",
             },
+            StorageError::VersionConflict { .. } => Self::Conflict {
+                code: "VERSION_CONFLICT",
+                message:
+                    "relationship record was updated concurrently; supply latest version and retry",
+            },
             StorageError::ConstraintViolation { .. } => Self::BadRequest {
                 code: "CONSTRAINT_VIOLATION",
                 message: "referenced parent record does not exist or violates integrity rules"
@@ -263,9 +268,49 @@ impl From<EngineError> for ApiError {
             },
             EngineError::StorageFailed(st) => st.into(),
             EngineError::DomainViolation(c) => c.into(),
+            EngineError::IntelFailed(ie) => ie.into(),
             EngineError::Cancelled
             | EngineError::EvidenceFailed(_)
             | EngineError::ConnectorFailed(_) => Self::InternalError,
+        }
+    }
+}
+
+impl From<anviksha_intel::IntelError> for ApiError {
+    fn from(err: anviksha_intel::IntelError) -> Self {
+        match err {
+            anviksha_intel::IntelError::InvalidInput {
+                entity,
+                field,
+                reason,
+            } => Self::BadRequest {
+                code: "INVALID_INTEL_INPUT",
+                message: format!("invalid {entity}.{field}: {reason}"),
+            },
+            anviksha_intel::IntelError::MissingEvidence { entity, reason } => Self::BadRequest {
+                code: "MISSING_SUPPORTING_EVIDENCE",
+                message: format!("missing evidence on {entity}: {reason}"),
+            },
+            anviksha_intel::IntelError::DuplicateEntity { .. }
+            | anviksha_intel::IntelError::DuplicateRelationship { .. } => Self::Conflict {
+                code: "DUPLICATE_INTEL_RECORD",
+                message: "duplicate intelligence identifier within case graph",
+            },
+            anviksha_intel::IntelError::EntityNotFound { .. } => Self::NotFound {
+                resource: "IntelEntity",
+            },
+            anviksha_intel::IntelError::RelationshipNotFound { .. } => Self::NotFound {
+                resource: "IntelRelationship",
+            },
+            anviksha_intel::IntelError::CrossCaseBoundaryViolation { .. } => Self::Forbidden {
+                message: "intelligence request violates case isolation boundary",
+            },
+            anviksha_intel::IntelError::ReviewStateConflict { .. } => Self::Conflict {
+                code: "REVIEW_STATE_CONFLICT",
+                message: "relationship review state transition conflict",
+            },
+            anviksha_intel::IntelError::AuthorizationDenied(sec) => sec.into(),
+            anviksha_intel::IntelError::DomainViolation(c) => c.into(),
         }
     }
 }

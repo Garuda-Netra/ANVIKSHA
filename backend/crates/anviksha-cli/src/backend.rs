@@ -15,9 +15,11 @@ use anviksha_connectors::{
 use anviksha_core::{CaseId, InvestigationMode, PLATFORM_NAME};
 
 use crate::api_client::{
-    AnvikshaApiClient, ApiCaseSummary, ApiConnectorReportSummary, ApiFindingSummary,
-    ApiInvestigationExecution, CreateCasePayload, StartDeepInvestigationPayload,
-    StartInvestigationPayload,
+    AnvikshaApiClient, ApiCaseSummary, ApiConnectorReportSummary, ApiCorrelationSummary,
+    ApiFindingSummary, ApiIntelEntityDetail, ApiIntelEntitySummary, ApiIntelQueryResponse,
+    ApiIntelRelationshipDetail, ApiIntelRelationshipSummary, ApiInvestigationExecution,
+    ApiUnifiedTimeline, CreateCasePayload, ReviewRelationshipPayload,
+    StartDeepInvestigationPayload, StartInvestigationPayload,
 };
 use crate::config::CliApiConfig;
 use crate::error::{CliError, CliResult};
@@ -100,7 +102,7 @@ impl AdvancedSearchScope {
     pub const fn readiness_note(&self) -> &'static str {
         match self {
             Self::CrossPlatformCorrelation => {
-                "Unsupported over REST API v1 (`anviksha-intel` not yet exposed on HTTP routes)"
+                "Supported for active cases via persistent cross-platform correlation (`anviksha intel correlate` / `query`)"
             }
             Self::DomainAndInfrastructure => {
                 "Unsupported in v1 (no live DNS/RDAP/infrastructure connector exposed yet)"
@@ -112,7 +114,7 @@ impl AdvancedSearchScope {
                 "Supported for CVE IDs via NVD connector (`advanced_deep_search` + `cve_id`)"
             }
             Self::EvidenceBackedRelationships => {
-                "Unsupported over REST API v1 (graph query endpoint not yet exposed)"
+                "Supported for active cases: inspect/review relationship graphs and unified timelines"
             }
         }
     }
@@ -159,11 +161,11 @@ impl BackendCapabilities {
             deep_media: true,
             deep_historical: true,
             deep_timeline: false,
-            adv_correlation: false,
+            adv_correlation: true,
             adv_infrastructure: false,
             adv_attack_surface: false,
             adv_known_cve: true,
-            adv_relationships: false,
+            adv_relationships: true,
         }
     }
 
@@ -201,7 +203,7 @@ impl BackendCapabilities {
         let (supported, reason) = match scope {
             AdvancedSearchScope::CrossPlatformCorrelation => (
                 self.adv_correlation,
-                "Cross-platform identity correlation is not yet exposed over REST API v1; refusing to substitute generic searches",
+                "Supported via `/api/v1/cases/{case_id}/intel/correlate` and cross-platform queries",
             ),
             AdvancedSearchScope::DomainAndInfrastructure => (
                 self.adv_infrastructure,
@@ -217,7 +219,7 @@ impl BackendCapabilities {
             ),
             AdvancedSearchScope::EvidenceBackedRelationships => (
                 self.adv_relationships,
-                "Evidence-backed relationship graph queries are not yet exposed over REST API v1",
+                "Supported via `/api/v1/cases/{case_id}/intel/relationships` and review endpoints",
             ),
         };
         if supported {
@@ -407,6 +409,76 @@ pub trait CliBackend {
         &self,
         req: &AdvancedSearchRequest,
     ) -> CliResult<SearchExecutionOutcome>;
+
+    fn correlate_case(&self) -> CliResult<ApiCorrelationSummary> {
+        Err(CliError::BackendUnavailable {
+            reason: "Cross-platform correlation requires an authenticated connection to ANVIKSHA REST API.".to_owned(),
+        })
+    }
+
+    fn list_intel_entities(
+        &self,
+        _entity_type: Option<&str>,
+    ) -> CliResult<Vec<ApiIntelEntitySummary>> {
+        Err(CliError::BackendUnavailable {
+            reason: "Intelligence entity queries require an authenticated connection to ANVIKSHA REST API.".to_owned(),
+        })
+    }
+
+    fn get_intel_entity(&self, _entity_id: &str) -> CliResult<ApiIntelEntityDetail> {
+        Err(CliError::BackendUnavailable {
+            reason: "Intelligence entity details require an authenticated connection to ANVIKSHA REST API.".to_owned(),
+        })
+    }
+
+    fn list_intel_relationships(
+        &self,
+        _review_state: Option<&str>,
+        _conflicts_only: bool,
+    ) -> CliResult<Vec<ApiIntelRelationshipSummary>> {
+        Err(CliError::BackendUnavailable {
+            reason: "Intelligence relationship queries require an authenticated connection to ANVIKSHA REST API.".to_owned(),
+        })
+    }
+
+    fn get_intel_relationship(
+        &self,
+        _relationship_id: &str,
+    ) -> CliResult<ApiIntelRelationshipDetail> {
+        Err(CliError::BackendUnavailable {
+            reason:
+                "Relationship details require an authenticated connection to ANVIKSHA REST API."
+                    .to_owned(),
+        })
+    }
+
+    fn review_intel_relationship(
+        &self,
+        _relationship_id: &str,
+        _new_state: &str,
+        _expected_version: u64,
+        _reason: &str,
+    ) -> CliResult<ApiIntelRelationshipSummary> {
+        Err(CliError::BackendUnavailable {
+            reason:
+                "Relationship review requires an authenticated connection to ANVIKSHA REST API."
+                    .to_owned(),
+        })
+    }
+
+    fn query_intel(&self, _kind: &str, _param: Option<&str>) -> CliResult<ApiIntelQueryResponse> {
+        Err(CliError::BackendUnavailable {
+            reason: "Cross-platform intelligence queries require an authenticated connection to ANVIKSHA REST API.".to_owned(),
+        })
+    }
+
+    fn get_case_timeline(&self) -> CliResult<ApiUnifiedTimeline> {
+        Err(CliError::BackendUnavailable {
+            reason:
+                "Unified case timeline requires an authenticated connection to ANVIKSHA REST API."
+                    .to_owned(),
+        })
+    }
 }
 
 /// Honest default backend used when no authenticated API client configuration is attached.
@@ -1254,6 +1326,97 @@ impl CliBackend for ApiCliBackend {
             reply.request_id,
             reply.data,
         ))
+    }
+
+    fn correlate_case(&self) -> CliResult<ApiCorrelationSummary> {
+        let bearer = self.current_valid_bearer()?;
+        let case_id = self.require_selected_case()?;
+        let reply = self.run_async(self.api.correlate_case(&bearer, &case_id))?;
+        Ok(reply.data)
+    }
+
+    fn list_intel_entities(
+        &self,
+        entity_type: Option<&str>,
+    ) -> CliResult<Vec<ApiIntelEntitySummary>> {
+        let bearer = self.current_valid_bearer()?;
+        let case_id = self.require_selected_case()?;
+        let reply = self.run_async(self.api.list_intel_entities(&bearer, &case_id, entity_type))?;
+        Ok(reply.data)
+    }
+
+    fn get_intel_entity(&self, entity_id: &str) -> CliResult<ApiIntelEntityDetail> {
+        let bearer = self.current_valid_bearer()?;
+        let case_id = self.require_selected_case()?;
+        let reply = self.run_async(self.api.get_intel_entity(&bearer, &case_id, entity_id))?;
+        Ok(reply.data)
+    }
+
+    fn list_intel_relationships(
+        &self,
+        review_state: Option<&str>,
+        conflicts_only: bool,
+    ) -> CliResult<Vec<ApiIntelRelationshipSummary>> {
+        let bearer = self.current_valid_bearer()?;
+        let case_id = self.require_selected_case()?;
+        let reply = self.run_async(self.api.list_intel_relationships(
+            &bearer,
+            &case_id,
+            review_state,
+            conflicts_only,
+        ))?;
+        Ok(reply.data)
+    }
+
+    fn get_intel_relationship(
+        &self,
+        relationship_id: &str,
+    ) -> CliResult<ApiIntelRelationshipDetail> {
+        let bearer = self.current_valid_bearer()?;
+        let case_id = self.require_selected_case()?;
+        let reply = self.run_async(self.api.get_intel_relationship(
+            &bearer,
+            &case_id,
+            relationship_id,
+        ))?;
+        Ok(reply.data)
+    }
+
+    fn review_intel_relationship(
+        &self,
+        relationship_id: &str,
+        new_state: &str,
+        expected_version: u64,
+        reason: &str,
+    ) -> CliResult<ApiIntelRelationshipSummary> {
+        let bearer = self.current_valid_bearer()?;
+        let case_id = self.require_selected_case()?;
+        let payload = ReviewRelationshipPayload {
+            review_state: new_state,
+            expected_version,
+            reason,
+        };
+        let reply = self.run_async(self.api.review_intel_relationship(
+            &bearer,
+            &case_id,
+            relationship_id,
+            &payload,
+        ))?;
+        Ok(reply.data)
+    }
+
+    fn query_intel(&self, kind: &str, param: Option<&str>) -> CliResult<ApiIntelQueryResponse> {
+        let bearer = self.current_valid_bearer()?;
+        let case_id = self.require_selected_case()?;
+        let reply = self.run_async(self.api.query_intel(&bearer, &case_id, kind, param))?;
+        Ok(reply.data)
+    }
+
+    fn get_case_timeline(&self) -> CliResult<ApiUnifiedTimeline> {
+        let bearer = self.current_valid_bearer()?;
+        let case_id = self.require_selected_case()?;
+        let reply = self.run_async(self.api.get_case_timeline(&bearer, &case_id))?;
+        Ok(reply.data)
     }
 }
 

@@ -28,11 +28,16 @@ pub mod state;
 
 pub use auth::{AuthProvider, ProductionUnconfiguredAuthProvider};
 pub use dto::{
-    CaseResponseDto, CreateCaseRequestDto, DeepCapabilityItemDto, DeepConnectorCapabilitiesDto,
-    DeepInvestigationExecutionResponseDto, FindingResponseDto, GenerateReportRequestDto,
-    GeneratedReportResponseDto, HealthResponseDto, InvestigationDetailResponseDto,
-    InvestigationExecutionResponseDto, InvestigationResponseDto, SessionIdentityResponseDto,
-    StartDeepInvestigationRequestDto, StartInvestigationRequestDto,
+    CaseResponseDto, CorrelationHistoryDto, CreateCaseRequestDto, DeepCapabilityItemDto,
+    DeepConnectorCapabilitiesDto, DeepInvestigationExecutionResponseDto, FindingResponseDto,
+    GenerateReportRequestDto, GeneratedReportResponseDto, HealthResponseDto, IntelConflictDto,
+    IntelEntityDetailDto, IntelEntityDto, IntelQueryParamsDto, IntelQueryResponseDto,
+    IntelRelationshipDetailDto, IntelRelationshipDto, IntelSignalDto,
+    InvestigationDetailResponseDto, InvestigationExecutionResponseDto, InvestigationResponseDto,
+    InvestigatorDecisionDto, ListEntitiesQueryDto, ListRelationshipsQueryDto,
+    ReviewRelationshipRequestDto, RunCorrelationResponseDto, SessionIdentityResponseDto,
+    StartDeepInvestigationRequestDto, StartInvestigationRequestDto, UnifiedTimelineEventDto,
+    UnifiedTimelineResponseDto,
 };
 pub use error::{
     error_envelope, ok_envelope, ApiError, ApiErrorResponse, ApiSuccessResponse, RequestId,
@@ -2231,5 +2236,315 @@ mod tests {
         assert_eq!(j_sub["data"]["findings"][0]["source_id"], "reddit-public");
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn api_intel_correlation_review_conflicts_timeline_and_rbac_enforced() {
+        use anviksha_core::{
+            AttributeValue, CollectionMetadata, ConfidenceAssessment, ConfidenceLevel, DataOrigin,
+            EvidenceReference, Finding, FindingAttribute, FindingId, FindingPayload, FindingSpec,
+            FindingStatus, FindingType, InvestigationId, InvestigationIdentity, InvestigationMode,
+            SourceId, SourceLocator, SourceReference, SourceTimestamp, TimestampUnavailableReason,
+        };
+        use anviksha_evidence::{
+            CollectionMethod, CustodyEventId, CustodyLedger, EmptyPayloadPolicy,
+            EvidenceIngestionSpec, EvidenceSourceOrigin, EvidenceVault, OriginalFilename,
+        };
+        use anviksha_storage::{FindingRepository, InvestigationRepository};
+
+        let (env, pool, app) =
+            setup_test_api("p21_api_intel", ApiSecurityConfig::production_default()).await;
+        let now = Timestamp::parse_utc_rfc3339("2026-12-12T12:00:00Z").expect("ts");
+
+        let vault_cfg =
+            EvidenceStorageConfig::new(env.vault_dir.to_string_lossy().as_ref(), 1024 * 1024)
+                .expect("vault cfg");
+        let vault = EvidenceVault::new(&vault_cfg).expect("vault");
+
+        let invg_id = InvestigationId::new("invg-api-p21").expect("invg");
+        InvestigationRepository::create(
+            &pool,
+            &InvestigationIdentity::new(
+                invg_id.clone(),
+                CaseId::new("case-a").expect("c"),
+                InvestigationMode::DeepSearch,
+                InvestigatorId::new("inv-a").expect("inv"),
+                now,
+            ),
+        )
+        .await
+        .expect("invg");
+
+        let mut ledger = CustodyLedger::new();
+        for (idx, (src_id, src_name, url, handle)) in [
+            (
+                "bluesky-public",
+                "Bluesky",
+                "https://bsky.app/profile/correl_user.bsky.social",
+                "correl_user",
+            ),
+            (
+                "github-public",
+                "GitHub",
+                "https://github.com/correl_user",
+                "correl_user",
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let ev_id = anviksha_core::EvidenceId::new(format!("ev-api-p21-{idx}")).expect("ev");
+            let prov = vault
+                .ingest_stream(
+                    &pool,
+                    &mut ledger,
+                    EvidenceIngestionSpec {
+                        evidence_id: ev_id.clone(),
+                        case_id: CaseId::new("case-a").expect("c"),
+                        original_filename: OriginalFilename::new(format!("snap_{idx}.json"))
+                            .expect("fn"),
+                        media_type: Some("application/json".to_owned()),
+                        source_locator: Some(SourceLocator::url(url).expect("url")),
+                        collected_at: now,
+                        source_timestamp: SourceTimestamp::unavailable(
+                            TimestampUnavailableReason::NotExposedBySource,
+                        ),
+                        collector_id: InvestigatorId::new("inv-a").expect("inv"),
+                        collection_method: CollectionMethod::HttpCapture,
+                        origin: EvidenceSourceOrigin::PublicWeb,
+                        parent_evidence_id: None,
+                        notes: None,
+                    },
+                    std::io::Cursor::new(b"{\"structured_payload\":null}"),
+                    EmptyPayloadPolicy::Reject,
+                    RequestOrigin::Api,
+                    CustodyEventId::new(format!("ce-api-p21-{idx}")).expect("ce"),
+                )
+                .await
+                .expect("ingest");
+            let finding = Finding::try_new(FindingSpec {
+                id: FindingId::new(format!("fnd-api-p21-{idx}")).expect("fid"),
+                case_id: CaseId::new("case-a").expect("c"),
+                finding_type: FindingType::Profile,
+                source: SourceReference::new(
+                    SourceId::new(src_id).expect("sid"),
+                    src_name,
+                    SourceLocator::url(url).expect("url"),
+                    DataOrigin::PublicWeb,
+                )
+                .expect("src"),
+                collection: CollectionMetadata::new(
+                    now,
+                    InvestigatorId::new("inv-a").expect("inv"),
+                    invg_id.clone(),
+                    InvestigationMode::DeepSearch,
+                    SourceTimestamp::unavailable(TimestampUnavailableReason::NotExposedBySource),
+                    "0.1.0",
+                )
+                .expect("col"),
+                confidence: ConfidenceAssessment::new(ConfidenceLevel::High, "Captured")
+                    .expect("c"),
+                evidence: EvidenceReference::captured(
+                    ev_id,
+                    prov.sha256,
+                    prov.byte_len,
+                    Some("application/json"),
+                    None,
+                )
+                .expect("ref"),
+                status: FindingStatus::Observed,
+                severity: anviksha_core::SeverityLevel::Informational,
+                payload: FindingPayload::Present {
+                    summary: format!("Captured {src_name}"),
+                    attributes: vec![
+                        FindingAttribute::new(
+                            "username",
+                            AttributeValue::Text((*handle).to_owned()),
+                        )
+                        .expect("a"),
+                        FindingAttribute::new(
+                            "profile_url",
+                            AttributeValue::Text((*url).to_owned()),
+                        )
+                        .expect("a"),
+                    ],
+                },
+            })
+            .expect("finding");
+            FindingRepository::create(&pool, &finding)
+                .await
+                .expect("create finding");
+        }
+
+        // 1. Auditor CANNOT trigger correlation (403 Forbidden).
+        let aud_corr = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/intel/correlate")
+            .header(header::AUTHORIZATION, "Bearer tok-auditor-a")
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(aud_corr).await.expect("r").status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. Outsider (case-b) CANNOT access case-a entities or correlate (403 Forbidden).
+        let cross_ent = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/cases/case-a/intel/entities")
+            .header(header::AUTHORIZATION, "Bearer tok-analyst-b")
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(cross_ent).await.expect("r").status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Analyst runs correlation -> 200 OK.
+        let run_corr = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/intel/correlate")
+            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
+            .body(Body::empty())
+            .expect("req");
+        let (st_corr, _, j_corr) =
+            read_json_body(app.clone().oneshot(run_corr).await.expect("r")).await;
+        assert_eq!(st_corr, StatusCode::OK);
+        assert!(j_corr["data"]["entities_persisted"].as_u64().unwrap_or(0) >= 2);
+        assert!(
+            j_corr["data"]["relationships_persisted"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+
+        // 4. Auditor CAN list relationships and entities (FindingView).
+        let list_rels = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/cases/case-a/intel/relationships")
+            .header(header::AUTHORIZATION, "Bearer tok-auditor-a")
+            .body(Body::empty())
+            .expect("req");
+        let (st_rels, _, j_rels) =
+            read_json_body(app.clone().oneshot(list_rels).await.expect("r")).await;
+        assert_eq!(st_rels, StatusCode::OK);
+        let rel_id = j_rels["data"][0]["relationship_id"]
+            .as_str()
+            .expect("rel id")
+            .to_owned();
+        let ver = j_rels["data"][0]["version"].as_u64().expect("ver");
+
+        // 5. Auditor CANNOT review relationship (403 Forbidden).
+        let aud_rev = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/api/v1/cases/case-a/intel/relationships/{rel_id}/review"
+            ))
+            .header(header::AUTHORIZATION, "Bearer tok-auditor-a")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "review_state": "ACCEPTED",
+                    "expected_version": ver,
+                    "reason": "Auditor attempt"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(aud_rev).await.expect("r").status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 6. Analyst rejects relationship -> 200 OK; stale version returns 409 Conflict.
+        let ana_rev = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/api/v1/cases/case-a/intel/relationships/{rel_id}/review"
+            ))
+            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "review_state": "REJECTED",
+                    "expected_version": ver,
+                    "reason": "Requires corroboration beyond shared handle"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        let (st_rev, _, j_rev) =
+            read_json_body(app.clone().oneshot(ana_rev).await.expect("r")).await;
+        assert_eq!(st_rev, StatusCode::OK);
+        assert_eq!(j_rev["data"]["review_state"], "REJECTED");
+
+        let stale_rev = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/api/v1/cases/case-a/intel/relationships/{rel_id}/review"
+            ))
+            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "review_state": "ACCEPTED",
+                    "expected_version": ver,
+                    "reason": "Stale"
+                })
+                .to_string(),
+            ))
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(stale_rev).await.expect("r").status(),
+            StatusCode::CONFLICT
+        );
+
+        // 7. Re-correlation preserves REJECTED, timeline & query & OpenAPI return 200 OK.
+        let rerun = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cases/case-a/intel/correlate")
+            .header(header::AUTHORIZATION, "Bearer tok-analyst-a")
+            .body(Body::empty())
+            .expect("req");
+        let (st_rerun, _, j_rerun) =
+            read_json_body(app.clone().oneshot(rerun).await.expect("r")).await;
+        assert_eq!(st_rerun, StatusCode::OK);
+        assert!(
+            j_rerun["data"]["rejected_preserved_count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+
+        let tl_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/cases/case-a/timeline")
+            .header(header::AUTHORIZATION, "Bearer tok-auditor-a")
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(tl_req).await.expect("r").status(),
+            StatusCode::OK
+        );
+
+        let q_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/cases/case-a/intel/query?kind=profiles_by_username&username=correl_user")
+            .header(header::AUTHORIZATION, "Bearer tok-auditor-a")
+            .body(Body::empty())
+            .expect("req");
+        let (st_q, _, j_q) = read_json_body(app.clone().oneshot(q_req).await.expect("r")).await;
+        assert_eq!(st_q, StatusCode::OK);
+        assert!(!j_q["data"]["entities"].as_array().expect("arr").is_empty());
+
+        let oa_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/openapi.json")
+            .body(Body::empty())
+            .expect("req");
+        let (st_oa, _, j_oa) = read_json_body(app.oneshot(oa_req).await.expect("r")).await;
+        assert_eq!(st_oa, StatusCode::OK);
+        assert!(j_oa["data"]["paths"]["/api/v1/cases/{case_id}/intel/correlate"].is_object());
+        assert!(j_oa["data"]["paths"]["/api/v1/cases/{case_id}/timeline"].is_object());
     }
 }

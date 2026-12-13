@@ -38,6 +38,10 @@ pub enum IntelError {
         expected_case: String,
         actual_case: String,
     },
+    ReviewStateConflict {
+        relationship_id: String,
+        reason: &'static str,
+    },
     AuthorizationDenied(SecurityError),
     DomainViolation(CoreError),
 }
@@ -79,6 +83,13 @@ impl fmt::Display for IntelError {
             } => write!(
                 f,
                 "cross-case boundary violation: expected case `{expected_case}`, found `{actual_case}`"
+            ),
+            Self::ReviewStateConflict {
+                relationship_id,
+                reason,
+            } => write!(
+                f,
+                "review state conflict for relationship `{relationship_id}`: {reason}"
             ),
             Self::AuthorizationDenied(err) => write!(f, "intelligence access denied: {err}"),
             Self::DomainViolation(err) => write!(f, "core domain invariant error: {err}"),

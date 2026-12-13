@@ -199,6 +199,159 @@ pub struct ApiInvestigationDetail {
     pub findings: Vec<ApiFindingSummary>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiCorrelationSummary {
+    pub case_id: String,
+    pub entities_persisted: usize,
+    pub relationships_persisted: usize,
+    pub rejected_preserved_count: usize,
+    pub conflict_count: usize,
+    pub history_entries_recorded: usize,
+    pub timeline_event_count: usize,
+    pub assessed_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiIntelEntitySummary {
+    pub entity_id: String,
+    pub case_id: String,
+    pub entity_type: String,
+    pub redacted_label: String,
+    pub source_platforms: Vec<String>,
+    pub source_locators: Vec<String>,
+    pub public_identifiers: Vec<String>,
+    pub organizations: Vec<String>,
+    pub origin_classification: String,
+    pub confidence_level: String,
+    pub first_observed: Option<String>,
+    pub last_observed: Option<String>,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiIntelSignalSummary {
+    pub kind: String,
+    pub weight: u8,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiIntelConflictSummary {
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiInvestigatorDecisionSummary {
+    pub decision_id: String,
+    pub previous_state: String,
+    pub new_state: String,
+    pub investigator_id: String,
+    pub decided_at: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiCorrelationHistorySummary {
+    pub history_id: String,
+    pub assessed_at: String,
+    pub score: u8,
+    pub classification: String,
+    pub independent_evidence_count: usize,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiIntelRelationshipSummary {
+    pub relationship_id: String,
+    pub case_id: String,
+    pub relationship_type: String,
+    pub source_entity_id: String,
+    pub target_entity_id: String,
+    pub classification: String,
+    pub score: u8,
+    pub review_state: String,
+    pub version: u64,
+    pub confidence_level: String,
+    pub origin_classification: String,
+    pub source_platforms: Vec<String>,
+    pub source_references: Vec<String>,
+    pub observed_at_utc: Option<String>,
+    pub observed_at_unavailable_reason: Option<String>,
+    pub collection_timestamp: Option<String>,
+    pub evidence_ids: Vec<String>,
+    pub signals: Vec<ApiIntelSignalSummary>,
+    pub conflicts: Vec<ApiIntelConflictSummary>,
+    pub explanation: String,
+    pub decisions_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiUnifiedTimelineEventSummary {
+    pub event_id: String,
+    pub case_id: String,
+    pub kind: String,
+    pub origin_category: String,
+    pub platform: String,
+    pub actor_ref: Option<String>,
+    pub source_url: Option<String>,
+    pub source_timestamp_utc: Option<String>,
+    pub source_timestamp_unavailable_reason: Option<String>,
+    pub collected_at: String,
+    pub confirmed_deletion: bool,
+    pub historical_state: Option<String>,
+    pub origin_classification: String,
+    pub evidence_ids: Vec<String>,
+    pub related_entity_ids: Vec<String>,
+    pub related_relationship_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiUnifiedTimeline {
+    pub case_id: String,
+    pub source_event_count: usize,
+    pub collection_event_count: usize,
+    pub investigator_action_count: usize,
+    pub unavailable_timestamp_count: usize,
+    pub confirmed_deletion_count: usize,
+    pub no_longer_visible_count: usize,
+    pub events: Vec<ApiUnifiedTimelineEventSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiIntelEntityDetail {
+    pub entity: ApiIntelEntitySummary,
+    pub relationships: Vec<ApiIntelRelationshipSummary>,
+    pub timeline_events: Vec<ApiUnifiedTimelineEventSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiIntelRelationshipDetail {
+    pub relationship: ApiIntelRelationshipSummary,
+    pub source_entity: ApiIntelEntitySummary,
+    pub target_entity: ApiIntelEntitySummary,
+    pub decisions: Vec<ApiInvestigatorDecisionSummary>,
+    pub history: Vec<ApiCorrelationHistorySummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiIntelQueryResponse {
+    pub case_id: String,
+    pub query_label: String,
+    pub entities: Vec<ApiIntelEntitySummary>,
+    pub relationships: Vec<ApiIntelRelationshipSummary>,
+    pub timeline_events: Vec<ApiUnifiedTimelineEventSummary>,
+    pub summary_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReviewRelationshipPayload<'a> {
+    pub review_state: &'a str,
+    pub expected_version: u64,
+    pub reason: &'a str,
+}
+
 /// Hardened HTTP client targeting `anviksha-api`.
 #[derive(Clone)]
 pub struct AnvikshaApiClient {
@@ -397,6 +550,151 @@ impl AnvikshaApiClient {
         .await
     }
 
+    pub async fn correlate_case(
+        &self,
+        bearer_token: &str,
+        case_id: &CaseId,
+    ) -> CliResult<ApiReply<ApiCorrelationSummary>> {
+        let path = format!("/api/v1/cases/{}/intel/correlate", case_id.as_str());
+        self.send_json::<(), ApiCorrelationSummary>(Method::POST, &path, Some(bearer_token), None)
+            .await
+    }
+
+    pub async fn list_intel_entities(
+        &self,
+        bearer_token: &str,
+        case_id: &CaseId,
+        entity_type: Option<&str>,
+    ) -> CliResult<ApiReply<Vec<ApiIntelEntitySummary>>> {
+        let path = match entity_type.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(et) => format!(
+                "/api/v1/cases/{}/intel/entities?entity_type={}",
+                case_id.as_str(),
+                url_encode_param(et)
+            ),
+            None => format!("/api/v1/cases/{}/intel/entities", case_id.as_str()),
+        };
+        self.send_json::<(), Vec<ApiIntelEntitySummary>>(
+            Method::GET,
+            &path,
+            Some(bearer_token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn get_intel_entity(
+        &self,
+        bearer_token: &str,
+        case_id: &CaseId,
+        entity_id: &str,
+    ) -> CliResult<ApiReply<ApiIntelEntityDetail>> {
+        let clean = validate_safe_path_segment(entity_id, "entity_id")?;
+        let path = format!("/api/v1/cases/{}/intel/entities/{clean}", case_id.as_str());
+        self.send_json::<(), ApiIntelEntityDetail>(Method::GET, &path, Some(bearer_token), None)
+            .await
+    }
+
+    pub async fn list_intel_relationships(
+        &self,
+        bearer_token: &str,
+        case_id: &CaseId,
+        review_state: Option<&str>,
+        conflicts_only: bool,
+    ) -> CliResult<ApiReply<Vec<ApiIntelRelationshipSummary>>> {
+        let mut params = Vec::new();
+        if let Some(st) = review_state.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("review_state={}", url_encode_param(st)));
+        }
+        if conflicts_only {
+            params.push("has_conflicts_only=true".to_owned());
+        }
+        let qs = if params.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", params.join("&"))
+        };
+        let path = format!("/api/v1/cases/{}/intel/relationships{qs}", case_id.as_str());
+        self.send_json::<(), Vec<ApiIntelRelationshipSummary>>(
+            Method::GET,
+            &path,
+            Some(bearer_token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn get_intel_relationship(
+        &self,
+        bearer_token: &str,
+        case_id: &CaseId,
+        relationship_id: &str,
+    ) -> CliResult<ApiReply<ApiIntelRelationshipDetail>> {
+        let clean = validate_safe_path_segment(relationship_id, "relationship_id")?;
+        let path = format!(
+            "/api/v1/cases/{}/intel/relationships/{clean}",
+            case_id.as_str()
+        );
+        self.send_json::<(), ApiIntelRelationshipDetail>(
+            Method::GET,
+            &path,
+            Some(bearer_token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn review_intel_relationship(
+        &self,
+        bearer_token: &str,
+        case_id: &CaseId,
+        relationship_id: &str,
+        payload: &ReviewRelationshipPayload<'_>,
+    ) -> CliResult<ApiReply<ApiIntelRelationshipSummary>> {
+        let clean = validate_safe_path_segment(relationship_id, "relationship_id")?;
+        let path = format!(
+            "/api/v1/cases/{}/intel/relationships/{clean}/review",
+            case_id.as_str()
+        );
+        self.send_json(Method::POST, &path, Some(bearer_token), Some(payload))
+            .await
+    }
+
+    pub async fn query_intel(
+        &self,
+        bearer_token: &str,
+        case_id: &CaseId,
+        kind: &str,
+        param: Option<&str>,
+    ) -> CliResult<ApiReply<ApiIntelQueryResponse>> {
+        let clean_kind = kind.trim();
+        let mut qs = format!("kind={}", url_encode_param(clean_kind));
+        if let Some(val) = param.map(str::trim).filter(|s| !s.is_empty()) {
+            let encoded = url_encode_param(val);
+            match clean_kind {
+                "profiles_by_username" => qs.push_str(&format!("&username={encoded}")),
+                "relationship_evidence" => qs.push_str(&format!("&relationship_id={encoded}")),
+                "content_by_entity" => qs.push_str(&format!("&entity_id={encoded}")),
+                "activity_timeline" => qs.push_str(&format!("&platform={encoded}")),
+                "multi_source_entities" => qs.push_str(&format!("&min_sources={encoded}")),
+                _ => {}
+            }
+        }
+        let path = format!("/api/v1/cases/{}/intel/query?{qs}", case_id.as_str());
+        self.send_json::<(), ApiIntelQueryResponse>(Method::GET, &path, Some(bearer_token), None)
+            .await
+    }
+
+    pub async fn get_case_timeline(
+        &self,
+        bearer_token: &str,
+        case_id: &CaseId,
+    ) -> CliResult<ApiReply<ApiUnifiedTimeline>> {
+        let path = format!("/api/v1/cases/{}/timeline", case_id.as_str());
+        self.send_json::<(), ApiUnifiedTimeline>(Method::GET, &path, Some(bearer_token), None)
+            .await
+    }
+
     async fn send_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         method: Method,
@@ -577,4 +875,32 @@ fn map_error_status(
             request_id,
         },
     }
+}
+
+fn validate_safe_path_segment<'a>(raw: &'a str, field: &'static str) -> CliResult<&'a str> {
+    let clean = raw.trim();
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains("..")
+        || clean.contains('?')
+        || clean.contains('#')
+    {
+        return Err(CliError::InvalidInput {
+            field,
+            reason: "identifier contains invalid path characters",
+        });
+    }
+    Ok(clean)
+}
+
+fn url_encode_param(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }

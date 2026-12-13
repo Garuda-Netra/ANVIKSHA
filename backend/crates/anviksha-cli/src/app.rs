@@ -8,8 +8,8 @@ use crate::settings::{run_settings_direct, run_settings_interactive};
 use crate::ui::{render_branding_banner, MenuDisplayItem, TerminalSession};
 use crate::workflows::{
     run_advanced_search_direct, run_advanced_search_interactive, run_auth_direct, run_cases_direct,
-    run_deep_search_direct, run_deep_search_interactive, run_normal_search_direct,
-    run_normal_search_interactive, WorkflowExit,
+    run_deep_search_direct, run_deep_search_interactive, run_intel_direct,
+    run_normal_search_direct, run_normal_search_interactive, WorkflowExit,
 };
 
 /// Executes ANVIKSHA CLI cleanly in either interactive mode or direct subcommand mode.
@@ -34,6 +34,7 @@ pub fn run_cli(
         Some(CliCommand::Settings { section }) => run_settings_direct(term, backend, section),
         Some(CliCommand::Auth(auth_args)) => run_auth_direct(term, backend, &auth_args),
         Some(CliCommand::Cases(cases_args)) => run_cases_direct(term, backend, &cases_args),
+        Some(CliCommand::Intel(intel_args)) => run_intel_direct(term, backend, &intel_args),
     };
 
     if matches!(res, Err(CliError::Interrupted)) {

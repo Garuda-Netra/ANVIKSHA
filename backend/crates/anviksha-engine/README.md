@@ -14,6 +14,7 @@ Central asynchronous Investigation Orchestration Engine for **ANVIKSHA (अन�
 - **`anviksha-evidence`:** Streams canonical normalized observation snapshots (including full serialized Deep Search `CollectionSnapshot` / `HistoricalActivity` structured payloads and `completeness` metadata) into `EvidenceVault` (`SHA-256` + `CustodyLedger`, retaining `collection_status=COMPLETE|PARTIAL` summary notes in custody metadata) for `VERIFIED`/`OBSERVED` results without storing raw bytes in arbitrary DB fields.
 - **`anviksha-connectors`:** Selects and runs compatible `Connector` and `DeepSearchConnector` implementations from `ConnectorRegistry` (including `BlueskyConnector`, `MastodonConnector`, `RedditConnector`, and `EvidenceImportConnector`) using `DeepSearchConnector::accepts_target(&SearchInput)` routing so platform-specific queries only dispatch to compatible connectors. `InvestigationEngine::execute_deep` verifies explicit Deep Search capability support, enforces `media_download_permitted` permissions, supports immediate `watch::Receiver<bool>` cancellation across Deep Search tasks, isolates partial secondary API failures and incomplete `CollectionSnapshot` captures (`!completeness.completed`) into `CompletedWithRestrictions` with explicit `partial_collection` + `incomplete_reasons`, and returns `EngineError::UnsupportedCapability` rather than silently downgrading to Normal Search.
 - **Operational Diagnostics:** `InvestigationEngine::connector_diagnostics_listing()` exposes safe connector metrics from `ConnectorRegistry::list_diagnostics()` without exposing credentials or search inputs.
+- **Persistent Intelligence & Timeline (`intel_service.rs`):** `correlate_case_intelligence`, `review_relationship`, `list_case_entities`, `get_case_entity_detail`, `list_case_relationships`, `get_case_relationship_detail`, `build_unified_case_timeline`, and `query_cross_platform` enforce `PolicyEngine` (`FindingManage` / `FindingView` / `EvidenceView`), verify vaulted evidence integrity via `EvidenceVault::open_controlled_read` (failing closed on `IntegrityMismatch`), persist entities/relationships/history transactionally in `IntelGraphRepository`, preserve `REJECTED` decisions, and emit `AuditEvent` records.
 
 ---
 
@@ -62,5 +63,5 @@ cargo test -p anviksha-engine
 ```
 
 **Known Limitations:**
-- Automated tests use deterministic in-process `MockConnector` implementations and temporary SQLite databases rather than live external APIs.
-- Cross-platform identity correlation (`anviksha-intel`), reporting, CLI menus, and Web UI remain deferred to later prompts.
+- Automated tests use deterministic in-process `MockConnector` / loopback HTTP mock servers and temporary SQLite databases rather than live external APIs.
+- Public attack-surface scanning (Shodan/Censys), automated live DNS/RDAP crawling, and Web UI components belong to separate stages.

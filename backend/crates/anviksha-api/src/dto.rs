@@ -13,7 +13,15 @@ use anviksha_core::{
     FindingPayload, FindingStatus, InvestigationIdentity, InvestigationMode, SourceId,
     SourceTimestamp,
 };
-use anviksha_engine::InvestigationOutcome;
+use anviksha_engine::{
+    CorrelationRunSummary, CrossPlatformQueryResult, EntityDetail, InvestigationOutcome,
+    RelationshipDetail,
+};
+use anviksha_intel::{
+    ConflictIndicator, CorrelationClassification, CorrelationHistoryEntry, CorrelationSignal,
+    EntityType, IntelEntity, IntelRelationship, InvestigatorDecision, RelationshipReviewState,
+    UnifiedTimeline, UnifiedTimelineEvent,
+};
 use anviksha_reports::{redact_sensitive_text, RedactionPolicy, ReportFormat};
 
 use crate::error::ApiError;
@@ -590,4 +598,521 @@ pub struct GeneratedReportResponseDto {
     pub integrity_disclaimer: &'static str,
     pub content_type: &'static str,
     pub body_text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunCorrelationResponseDto {
+    pub case_id: String,
+    pub entities_persisted: usize,
+    pub relationships_persisted: usize,
+    pub rejected_preserved_count: usize,
+    pub conflict_count: usize,
+    pub history_entries_recorded: usize,
+    pub timeline_event_count: usize,
+    pub assessed_at: String,
+}
+
+impl From<CorrelationRunSummary> for RunCorrelationResponseDto {
+    fn from(s: CorrelationRunSummary) -> Self {
+        Self {
+            case_id: s.case_id.as_str().to_owned(),
+            entities_persisted: s.entities_persisted,
+            relationships_persisted: s.relationships_persisted,
+            rejected_preserved_count: s.rejected_preserved_count,
+            conflict_count: s.conflict_count,
+            history_entries_recorded: s.history_entries_recorded,
+            timeline_event_count: s.timeline_event_count,
+            assessed_at: s.assessed_at.to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListEntitiesQueryDto {
+    pub entity_type: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+impl ListEntitiesQueryDto {
+    pub fn parse_entity_type(&self) -> Result<Option<EntityType>, ApiError> {
+        let Some(ref raw) = self.entity_type else {
+            return Ok(None);
+        };
+        let parsed = match raw.trim().to_ascii_uppercase().as_str() {
+            "PERSON_REFERENCE" => EntityType::PersonReference,
+            "USERNAME" => EntityType::Username,
+            "EMAIL" => EntityType::Email,
+            "PHONE_NUMBER" => EntityType::PhoneNumber,
+            "SOCIAL_PROFILE" => EntityType::SocialProfile,
+            "DOMAIN" => EntityType::Domain,
+            "IP_ADDRESS" => EntityType::IpAddress,
+            "ORGANIZATION" => EntityType::Organization,
+            "CONTENT_REFERENCE" => EntityType::ContentReference,
+            "EVIDENCE_REFERENCE" => EntityType::EvidenceReference,
+            _ => {
+                return Err(ApiError::BadRequest {
+                    code: "INVALID_ENTITY_TYPE",
+                    message: "unsupported entity_type filter".to_owned(),
+                });
+            }
+        };
+        Ok(Some(parsed))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListRelationshipsQueryDto {
+    pub review_state: Option<String>,
+    pub classification: Option<String>,
+    pub has_conflicts_only: Option<bool>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+impl ListRelationshipsQueryDto {
+    pub fn parse_review_state(&self) -> Result<Option<RelationshipReviewState>, ApiError> {
+        let Some(ref raw) = self.review_state else {
+            return Ok(None);
+        };
+        RelationshipReviewState::parse(raw)
+            .map(Some)
+            .map_err(|_| ApiError::BadRequest {
+                code: "INVALID_REVIEW_STATE",
+                message: "review_state must be SUGGESTED, ACCEPTED, REJECTED, or NEEDS_REVIEW"
+                    .to_owned(),
+            })
+    }
+
+    pub fn parse_classification(&self) -> Result<Option<CorrelationClassification>, ApiError> {
+        let Some(ref raw) = self.classification else {
+            return Ok(None);
+        };
+        let parsed = match raw.trim().to_ascii_uppercase().as_str() {
+            "STRONG_EVIDENCE" => CorrelationClassification::StrongEvidence,
+            "MODERATE_EVIDENCE" => CorrelationClassification::ModerateEvidence,
+            "WEAK_INDICATOR" => CorrelationClassification::WeakIndicator,
+            "INSUFFICIENT_EVIDENCE" => CorrelationClassification::InsufficientEvidence,
+            "CONFLICTING_EVIDENCE" => CorrelationClassification::ConflictingEvidence,
+            _ => {
+                return Err(ApiError::BadRequest {
+                    code: "INVALID_CLASSIFICATION",
+                    message: "unrecognized correlation classification filter".to_owned(),
+                });
+            }
+        };
+        Ok(Some(parsed))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRelationshipRequestDto {
+    pub review_state: String,
+    pub expected_version: u64,
+    pub reason: String,
+}
+
+impl ReviewRelationshipRequestDto {
+    pub fn parse_review_state(&self) -> Result<RelationshipReviewState, ApiError> {
+        RelationshipReviewState::parse(&self.review_state).map_err(|_| ApiError::BadRequest {
+            code: "INVALID_REVIEW_STATE",
+            message: "review_state must be SUGGESTED, ACCEPTED, REJECTED, or NEEDS_REVIEW"
+                .to_owned(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntelQueryParamsDto {
+    pub kind: String,
+    pub username: Option<String>,
+    pub relationship_id: Option<String>,
+    pub entity_id: Option<String>,
+    pub platform: Option<String>,
+    pub min_sources: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntelEntityDto {
+    pub entity_id: String,
+    pub case_id: String,
+    pub entity_type: &'static str,
+    pub redacted_label: String,
+    pub source_platforms: Vec<String>,
+    pub source_locators: Vec<String>,
+    pub public_identifiers: Vec<String>,
+    pub organizations: Vec<String>,
+    pub origin_classification: &'static str,
+    pub confidence_level: &'static str,
+    pub first_observed: Option<String>,
+    pub last_observed: Option<String>,
+    pub evidence_ids: Vec<String>,
+}
+
+impl From<&IntelEntity> for IntelEntityDto {
+    fn from(ent: &IntelEntity) -> Self {
+        let origin_class = match ent.classification() {
+            anviksha_core::EvidenceClassification::PublicOsint => "PUBLIC_OSINT",
+            anviksha_core::EvidenceClassification::AuthorizedPrivate => "AUTHORIZED_PRIVATE",
+        };
+        Self {
+            entity_id: ent.id().as_str().to_owned(),
+            case_id: ent.case_id().as_str().to_owned(),
+            entity_type: ent.entity_type().as_str(),
+            redacted_label: ent.value().redacted_descriptor(),
+            source_platforms: ent.source_platforms().to_vec(),
+            source_locators: ent
+                .source_locators()
+                .iter()
+                .map(|l| redact_sensitive_text(l))
+                .collect(),
+            public_identifiers: ent.public_identifiers().to_vec(),
+            organizations: ent
+                .organizations()
+                .iter()
+                .map(|o| redact_sensitive_text(o))
+                .collect(),
+            origin_classification: origin_class,
+            confidence_level: ent.confidence().level().as_str(),
+            first_observed: ent.first_observed().map(|t| t.to_rfc3339()),
+            last_observed: ent.last_observed().map(|t| t.to_rfc3339()),
+            evidence_ids: ent
+                .evidence_refs()
+                .iter()
+                .map(|e| e.evidence_id().as_str().to_owned())
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntelSignalDto {
+    pub kind: String,
+    pub weight: u8,
+    pub rationale: String,
+}
+
+impl From<&CorrelationSignal> for IntelSignalDto {
+    fn from(sig: &CorrelationSignal) -> Self {
+        Self {
+            kind: format!("{:?}", sig.kind),
+            weight: sig.weight,
+            rationale: sig.redacted_rationale.clone().into_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntelConflictDto {
+    pub kind: String,
+    pub detail: String,
+}
+
+impl From<&ConflictIndicator> for IntelConflictDto {
+    fn from(c: &ConflictIndicator) -> Self {
+        Self {
+            kind: format!("{:?}", c.kind),
+            detail: c.redacted_detail.clone().into_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InvestigatorDecisionDto {
+    pub decision_id: String,
+    pub previous_state: &'static str,
+    pub new_state: &'static str,
+    pub investigator_id: String,
+    pub decided_at: String,
+    pub reason: String,
+}
+
+impl From<&InvestigatorDecision> for InvestigatorDecisionDto {
+    fn from(d: &InvestigatorDecision) -> Self {
+        Self {
+            decision_id: d.decision_id.clone(),
+            previous_state: d.previous_state.as_str(),
+            new_state: d.new_state.as_str(),
+            investigator_id: d.investigator_id.as_str().to_owned(),
+            decided_at: d.decided_at.to_rfc3339(),
+            reason: redact_sensitive_text(&d.reason),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CorrelationHistoryDto {
+    pub history_id: String,
+    pub assessed_at: String,
+    pub score: u8,
+    pub classification: &'static str,
+    pub independent_evidence_count: usize,
+    pub note: String,
+}
+
+impl From<&CorrelationHistoryEntry> for CorrelationHistoryDto {
+    fn from(h: &CorrelationHistoryEntry) -> Self {
+        Self {
+            history_id: h.history_id.clone(),
+            assessed_at: h.assessed_at.to_rfc3339(),
+            score: h.score.value(),
+            classification: h.classification.as_str(),
+            independent_evidence_count: h.independent_evidence_count,
+            note: redact_sensitive_text(&h.note),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntelRelationshipDto {
+    pub relationship_id: String,
+    pub case_id: String,
+    pub relationship_type: &'static str,
+    pub source_entity_id: String,
+    pub target_entity_id: String,
+    pub classification: &'static str,
+    pub score: u8,
+    pub review_state: &'static str,
+    pub version: u64,
+    pub confidence_level: &'static str,
+    pub origin_classification: &'static str,
+    pub source_platforms: Vec<String>,
+    pub source_references: Vec<String>,
+    pub observed_at_utc: Option<String>,
+    pub observed_at_unavailable_reason: Option<String>,
+    pub collection_timestamp: Option<String>,
+    pub evidence_ids: Vec<String>,
+    pub signals: Vec<IntelSignalDto>,
+    pub conflicts: Vec<IntelConflictDto>,
+    pub explanation: String,
+    pub decisions_count: usize,
+}
+
+impl From<&IntelRelationship> for IntelRelationshipDto {
+    fn from(rel: &IntelRelationship) -> Self {
+        let origin_class = match rel.evidence_classification() {
+            anviksha_core::EvidenceClassification::PublicOsint => "PUBLIC_OSINT",
+            anviksha_core::EvidenceClassification::AuthorizedPrivate => "AUTHORIZED_PRIVATE",
+        };
+        let (obs_utc, obs_unavail) = match rel.observed_at() {
+            SourceTimestamp::Available { timestamp, .. } => (Some(timestamp.to_rfc3339()), None),
+            SourceTimestamp::Unavailable { reason } => (None, Some(format!("{reason:?}"))),
+        };
+        Self {
+            relationship_id: rel.id().as_str().to_owned(),
+            case_id: rel.case_id().as_str().to_owned(),
+            relationship_type: rel.relationship_type().as_str(),
+            source_entity_id: rel.source_entity_id().as_str().to_owned(),
+            target_entity_id: rel.target_entity_id().as_str().to_owned(),
+            classification: rel.classification().as_str(),
+            score: rel.score().value(),
+            review_state: rel.review_state().as_str(),
+            version: rel.version(),
+            confidence_level: rel.confidence().level().as_str(),
+            origin_classification: origin_class,
+            source_platforms: rel.source_platforms().to_vec(),
+            source_references: rel
+                .source_references()
+                .iter()
+                .map(|r| redact_sensitive_text(r))
+                .collect(),
+            observed_at_utc: obs_utc,
+            observed_at_unavailable_reason: obs_unavail,
+            collection_timestamp: rel.collection_timestamp().map(|t| t.to_rfc3339()),
+            evidence_ids: rel
+                .evidence_refs()
+                .iter()
+                .map(|e| e.evidence_id().as_str().to_owned())
+                .collect(),
+            signals: rel.signals().iter().map(IntelSignalDto::from).collect(),
+            conflicts: rel.conflicts().iter().map(IntelConflictDto::from).collect(),
+            explanation: redact_sensitive_text(rel.explanation()),
+            decisions_count: rel.decisions().len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnifiedTimelineEventDto {
+    pub event_id: String,
+    pub case_id: String,
+    pub kind: &'static str,
+    pub origin_category: &'static str,
+    pub platform: String,
+    pub actor_ref: Option<String>,
+    pub source_url: Option<String>,
+    pub source_timestamp_utc: Option<String>,
+    pub source_timestamp_unavailable_reason: Option<String>,
+    pub collected_at: String,
+    pub confirmed_deletion: bool,
+    pub historical_state: Option<String>,
+    pub origin_classification: &'static str,
+    pub evidence_ids: Vec<String>,
+    pub related_entity_ids: Vec<String>,
+    pub related_relationship_id: Option<String>,
+    pub summary: String,
+}
+
+impl From<&UnifiedTimelineEvent> for UnifiedTimelineEventDto {
+    fn from(ev: &UnifiedTimelineEvent) -> Self {
+        let origin_class = match ev.classification() {
+            anviksha_core::EvidenceClassification::PublicOsint => "PUBLIC_OSINT",
+            anviksha_core::EvidenceClassification::AuthorizedPrivate => "AUTHORIZED_PRIVATE",
+        };
+        let (src_utc, src_unavail) = match &ev.source_timestamp {
+            SourceTimestamp::Available { timestamp, .. } => (Some(timestamp.to_rfc3339()), None),
+            SourceTimestamp::Unavailable { reason } => (None, Some(format!("{reason:?}"))),
+        };
+        Self {
+            event_id: ev.event_id.clone(),
+            case_id: ev.case_id.as_str().to_owned(),
+            kind: ev.kind.as_str(),
+            origin_category: ev.origin_category.as_str(),
+            platform: ev.platform.clone(),
+            actor_ref: ev.actor_ref.as_deref().map(redact_sensitive_text),
+            source_url: ev.source_url.as_deref().map(redact_sensitive_text),
+            source_timestamp_utc: src_utc,
+            source_timestamp_unavailable_reason: src_unavail,
+            collected_at: ev.collected_at.to_rfc3339(),
+            confirmed_deletion: ev.confirmed_deletion,
+            historical_state: ev.historical_state.clone(),
+            origin_classification: origin_class,
+            evidence_ids: ev
+                .evidence_refs
+                .iter()
+                .map(|r| r.evidence_id().as_str().to_owned())
+                .collect(),
+            related_entity_ids: ev
+                .related_entity_ids
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect(),
+            related_relationship_id: ev
+                .related_relationship_id
+                .as_ref()
+                .map(|r| r.as_str().to_owned()),
+            summary: redact_sensitive_text(&ev.summary),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnifiedTimelineResponseDto {
+    pub case_id: String,
+    pub source_event_count: usize,
+    pub collection_event_count: usize,
+    pub investigator_action_count: usize,
+    pub unavailable_timestamp_count: usize,
+    pub confirmed_deletion_count: usize,
+    pub no_longer_visible_count: usize,
+    pub events: Vec<UnifiedTimelineEventDto>,
+}
+
+impl From<&UnifiedTimeline> for UnifiedTimelineResponseDto {
+    fn from(tl: &UnifiedTimeline) -> Self {
+        Self {
+            case_id: tl.case_id.as_str().to_owned(),
+            source_event_count: tl.source_event_count,
+            collection_event_count: tl.collection_event_count,
+            investigator_action_count: tl.investigator_action_count,
+            unavailable_timestamp_count: tl.unavailable_timestamp_count,
+            confirmed_deletion_count: tl.confirmed_deletion_count,
+            no_longer_visible_count: tl.no_longer_visible_count,
+            events: tl
+                .events
+                .iter()
+                .map(UnifiedTimelineEventDto::from)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntelEntityDetailDto {
+    pub entity: IntelEntityDto,
+    pub relationships: Vec<IntelRelationshipDto>,
+    pub timeline_events: Vec<UnifiedTimelineEventDto>,
+}
+
+impl From<&EntityDetail> for IntelEntityDetailDto {
+    fn from(detail: &EntityDetail) -> Self {
+        Self {
+            entity: IntelEntityDto::from(&detail.entity),
+            relationships: detail
+                .relationships
+                .iter()
+                .map(IntelRelationshipDto::from)
+                .collect(),
+            timeline_events: detail
+                .timeline_events
+                .iter()
+                .map(UnifiedTimelineEventDto::from)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntelRelationshipDetailDto {
+    pub relationship: IntelRelationshipDto,
+    pub source_entity: IntelEntityDto,
+    pub target_entity: IntelEntityDto,
+    pub decisions: Vec<InvestigatorDecisionDto>,
+    pub history: Vec<CorrelationHistoryDto>,
+}
+
+impl From<&RelationshipDetail> for IntelRelationshipDetailDto {
+    fn from(detail: &RelationshipDetail) -> Self {
+        Self {
+            relationship: IntelRelationshipDto::from(&detail.relationship),
+            source_entity: IntelEntityDto::from(&detail.source_entity),
+            target_entity: IntelEntityDto::from(&detail.target_entity),
+            decisions: detail
+                .decisions
+                .iter()
+                .map(InvestigatorDecisionDto::from)
+                .collect(),
+            history: detail
+                .history
+                .iter()
+                .map(CorrelationHistoryDto::from)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntelQueryResponseDto {
+    pub case_id: String,
+    pub query_label: &'static str,
+    pub entities: Vec<IntelEntityDto>,
+    pub relationships: Vec<IntelRelationshipDto>,
+    pub timeline_events: Vec<UnifiedTimelineEventDto>,
+    pub summary_notes: Vec<String>,
+}
+
+impl From<&CrossPlatformQueryResult> for IntelQueryResponseDto {
+    fn from(res: &CrossPlatformQueryResult) -> Self {
+        Self {
+            case_id: res.case_id.as_str().to_owned(),
+            query_label: res.query_label,
+            entities: res.entities.iter().map(IntelEntityDto::from).collect(),
+            relationships: res
+                .relationships
+                .iter()
+                .map(IntelRelationshipDto::from)
+                .collect(),
+            timeline_events: res
+                .timeline_events
+                .iter()
+                .map(UnifiedTimelineEventDto::from)
+                .collect(),
+            summary_notes: res.summary_notes.clone(),
+        }
+    }
 }

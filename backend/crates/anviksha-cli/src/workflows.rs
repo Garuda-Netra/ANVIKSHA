@@ -2,13 +2,18 @@
 
 use anviksha_core::CaseId;
 
-use crate::api_client::ApiCaseSummary;
+use crate::api_client::{
+    ApiCaseSummary, ApiIntelEntityDetail, ApiIntelEntitySummary, ApiIntelQueryResponse,
+    ApiIntelRelationshipDetail, ApiIntelRelationshipSummary, ApiUnifiedTimeline,
+};
 use crate::backend::{
-    AdvancedSearchRequest, CapabilityAvailability, CliBackend, CliFindingView, DeepSearchRequest,
-    DeepSearchScope, SearchExecutionOutcome, ADVANCED_SEARCH_SCOPES, DEEP_SEARCH_SCOPES,
+    AdvancedSearchRequest, AdvancedSearchScope, CapabilityAvailability, CliBackend, CliFindingView,
+    DeepSearchRequest, DeepSearchScope, SearchExecutionOutcome, ADVANCED_SEARCH_SCOPES,
+    DEEP_SEARCH_SCOPES,
 };
 use crate::cli::{
-    AuthArgs, AuthCommand, CasesArgs, CasesCommand, NormalSearchArgs, ScopeTargetArgs,
+    AuthArgs, AuthCommand, CasesArgs, CasesCommand, IntelArgs, IntelCommand, NormalSearchArgs,
+    ScopeTargetArgs,
 };
 use crate::error::{CliError, CliResult};
 use crate::menu::{parse_yes_no, MenuAction};
@@ -407,6 +412,17 @@ pub fn run_advanced_search_interactive(
                     "Refusing to replace unsupported scope with a generic Normal Search.",
                 )?;
                 continue;
+            }
+            if matches!(
+                scope,
+                AdvancedSearchScope::CrossPlatformCorrelation
+                    | AdvancedSearchScope::EvidenceBackedRelationships
+            ) {
+                match run_intel_interactive_menu(term, backend)? {
+                    WorkflowExit::Completed => return Ok(WorkflowExit::Completed),
+                    WorkflowExit::BackToMain => continue,
+                    WorkflowExit::ExitApp => return Ok(WorkflowExit::ExitApp),
+                }
             }
         }
 
@@ -1087,5 +1103,408 @@ fn render_case_detail(term: &mut dyn TerminalSession, c: &ApiCaseSummary) -> Cli
     term.write_line(&format!("  Status          : {}", c.status))?;
     term.write_line(&format!("  Lead            : {}", c.lead_investigator_id))?;
     term.write_line(&format!("  Created At      : {}", c.created_at))?;
+    Ok(())
+}
+
+/// Interactive cross-platform correlation, entity/relationship inspection, review, and timeline menu
+/// exposed cleanly inside Option 3 (Advanced Deep Search).
+fn run_intel_interactive_menu(
+    term: &mut dyn TerminalSession,
+    backend: &dyn CliBackend,
+) -> CliResult<WorkflowExit> {
+    let items = [
+        MenuDisplayItem {
+            number: 1,
+            label: "Run Case Correlation",
+            description:
+                "Correlate findings and verified vault evidence into persistent graph edges",
+        },
+        MenuDisplayItem {
+            number: 2,
+            label: "View Case Entities",
+            description: "List persisted cross-platform entities with redacted labels",
+        },
+        MenuDisplayItem {
+            number: 3,
+            label: "Inspect Entity Detail & Content",
+            description: "Inspect a single entity ID, connected edges, and content timeline",
+        },
+        MenuDisplayItem {
+            number: 4,
+            label: "View Relationships & Conflicts",
+            description: "List suggested/accepted/rejected/needs-review edges and conflicts",
+        },
+        MenuDisplayItem {
+            number: 5,
+            label: "Inspect Relationship Evidence",
+            description: "View signals, conflicts, evidence IDs, and review history for an edge",
+        },
+        MenuDisplayItem {
+            number: 6,
+            label: "Submit Review Decision",
+            description: "Accept, reject, or mark a relationship NEEDS_REVIEW with reason",
+        },
+        MenuDisplayItem {
+            number: 7,
+            label: "View Unified Case Timeline",
+            description: "Chronological timeline preserving unavailable source timestamps",
+        },
+        MenuDisplayItem {
+            number: 8,
+            label: "Query Cross-Platform Intelligence",
+            description: "Query profiles by username, conflicting evidence, or multi-source nodes",
+        },
+    ];
+
+    loop {
+        let act = match term.select_from_list("INTELLIGENCE CORRELATION & REVIEW", &items, true) {
+            Ok(a) => a,
+            Err(CliError::InvalidSelection { reason }) => {
+                term.write_line(&format!("Error: {reason}"))?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        match act {
+            MenuAction::Back => return Ok(WorkflowExit::BackToMain),
+            MenuAction::Exit => return Ok(WorkflowExit::ExitApp),
+            MenuAction::Select(0) => match backend.correlate_case() {
+                Ok(sum) => {
+                    term.write_line(&format!(
+                        "Correlated case `{}`: entities={}, relationships={}, rejected_preserved={}, conflicts={}, history={}, timeline_events={}",
+                        sum.case_id,
+                        sum.entities_persisted,
+                        sum.relationships_persisted,
+                        sum.rejected_preserved_count,
+                        sum.conflict_count,
+                        sum.history_entries_recorded,
+                        sum.timeline_event_count
+                    ))?;
+                }
+                Err(err) => render_interactive_backend_error(term, &err, None)?,
+            },
+            MenuAction::Select(1) => match backend.list_intel_entities(None) {
+                Ok(list) => render_intel_entities(term, &list)?,
+                Err(err) => render_interactive_backend_error(term, &err, None)?,
+            },
+            MenuAction::Select(2) => {
+                let eid = term.read_line("Enter Entity ID: ")?;
+                match backend.get_intel_entity(eid.trim()) {
+                    Ok(detail) => render_intel_entity_detail(term, &detail)?,
+                    Err(err) => render_interactive_backend_error(term, &err, None)?,
+                }
+            }
+            MenuAction::Select(3) => match backend.list_intel_relationships(None, false) {
+                Ok(list) => render_intel_relationships(term, &list)?,
+                Err(err) => render_interactive_backend_error(term, &err, None)?,
+            },
+            MenuAction::Select(4) => {
+                let rid = term.read_line("Enter Relationship ID: ")?;
+                match backend.get_intel_relationship(rid.trim()) {
+                    Ok(detail) => render_intel_relationship_detail(term, &detail)?,
+                    Err(err) => render_interactive_backend_error(term, &err, None)?,
+                }
+            }
+            MenuAction::Select(5) => {
+                let rid = term.read_line("Enter Relationship ID: ")?;
+                let state = term.read_line("Enter new state (ACCEPTED/REJECTED/NEEDS_REVIEW): ")?;
+                let ver_raw = term.read_line("Enter expected version number: ")?;
+                let reason = term.read_line("Enter mandatory review reason: ")?;
+                let ver: u64 = match ver_raw.trim().parse() {
+                    Ok(v) if v >= 1 => v,
+                    _ => {
+                        term.write_line("Invalid expected_version (must be integer >= 1).")?;
+                        continue;
+                    }
+                };
+                match backend.review_intel_relationship(rid.trim(), state.trim(), ver, &reason) {
+                    Ok(updated) => render_intel_relationships(term, &[updated])?,
+                    Err(err) => render_interactive_backend_error(term, &err, None)?,
+                }
+            }
+            MenuAction::Select(6) => match backend.get_case_timeline() {
+                Ok(tl) => render_unified_timeline(term, &tl)?,
+                Err(err) => render_interactive_backend_error(term, &err, None)?,
+            },
+            MenuAction::Select(_) => {
+                let kind = term.read_line(
+                    "Query kind (profiles_by_username / conflicting_evidence / multi_source_entities / content_by_entity): ",
+                )?;
+                let param = term.read_line("Optional parameter (username/entity_id or blank): ")?;
+                let p_opt = if param.trim().is_empty() {
+                    None
+                } else {
+                    Some(param.trim())
+                };
+                match backend.query_intel(kind.trim(), p_opt) {
+                    Ok(res) => render_intel_query_result(term, &res)?,
+                    Err(err) => render_interactive_backend_error(term, &err, None)?,
+                }
+            }
+        }
+    }
+}
+
+/// Direct `anviksha intel ...` CLI command execution.
+pub fn run_intel_direct(
+    term: &mut dyn TerminalSession,
+    backend: &dyn CliBackend,
+    args: &IntelArgs,
+) -> CliResult<()> {
+    let case_opt = match &args.action {
+        IntelCommand::Correlate { case }
+        | IntelCommand::Entities { case, .. }
+        | IntelCommand::Entity { case, .. }
+        | IntelCommand::Relationships { case, .. }
+        | IntelCommand::Relationship { case, .. }
+        | IntelCommand::Review { case, .. }
+        | IntelCommand::Timeline { case }
+        | IntelCommand::Query { case, .. } => case.as_deref(),
+    };
+    select_explicit_case_if_needed(backend, case_opt)?;
+
+    match &args.action {
+        IntelCommand::Correlate { .. } => {
+            let sum = backend.correlate_case()?;
+            term.write_line("")?;
+            term.write_line("[INTELLIGENCE CORRELATION COMPLETE]")?;
+            term.write_line(&format!("  Case ID               : {}", sum.case_id))?;
+            term.write_line(&format!(
+                "  Entities Persisted    : {}",
+                sum.entities_persisted
+            ))?;
+            term.write_line(&format!(
+                "  Relationships Stored  : {}",
+                sum.relationships_persisted
+            ))?;
+            term.write_line(&format!(
+                "  Rejected Preserved    : {}",
+                sum.rejected_preserved_count
+            ))?;
+            term.write_line(&format!("  Conflicts Detected    : {}", sum.conflict_count))?;
+            term.write_line(&format!(
+                "  History Entries       : {}",
+                sum.history_entries_recorded
+            ))?;
+            term.write_line(&format!(
+                "  Timeline Events       : {}",
+                sum.timeline_event_count
+            ))?;
+            term.write_line(&format!("  Assessed At (UTC)     : {}", sum.assessed_at))
+        }
+        IntelCommand::Entities { entity_type, .. } => {
+            let list = backend.list_intel_entities(entity_type.as_deref())?;
+            render_intel_entities(term, &list)
+        }
+        IntelCommand::Entity { id, .. } => {
+            let detail = backend.get_intel_entity(id)?;
+            render_intel_entity_detail(term, &detail)
+        }
+        IntelCommand::Relationships {
+            state,
+            conflicts_only,
+            ..
+        } => {
+            let list = backend.list_intel_relationships(state.as_deref(), *conflicts_only)?;
+            render_intel_relationships(term, &list)
+        }
+        IntelCommand::Relationship { id, .. } => {
+            let detail = backend.get_intel_relationship(id)?;
+            render_intel_relationship_detail(term, &detail)
+        }
+        IntelCommand::Review {
+            id,
+            state,
+            version,
+            reason,
+            ..
+        } => {
+            let updated = backend.review_intel_relationship(id, state, *version, reason)?;
+            term.write_line("")?;
+            term.write_line("[RELATIONSHIP REVIEW RECORDED]")?;
+            render_intel_relationships(term, &[updated])
+        }
+        IntelCommand::Timeline { .. } => {
+            let tl = backend.get_case_timeline()?;
+            render_unified_timeline(term, &tl)
+        }
+        IntelCommand::Query { kind, param, .. } => {
+            let res = backend.query_intel(kind, param.as_deref())?;
+            render_intel_query_result(term, &res)
+        }
+    }
+}
+
+fn render_intel_entities(
+    term: &mut dyn TerminalSession,
+    entities: &[ApiIntelEntitySummary],
+) -> CliResult<()> {
+    term.write_line("")?;
+    term.write_line(&format!("[INTELLIGENCE ENTITIES ({})]", entities.len()))?;
+    for e in entities {
+        term.write_line(&format!(
+            "  * {} | {} | {} | platforms=[{}] | origin={} | evidence=[{}]",
+            e.entity_id,
+            e.entity_type,
+            e.redacted_label,
+            e.source_platforms.join(","),
+            e.origin_classification,
+            e.evidence_ids.join(",")
+        ))?;
+    }
+    Ok(())
+}
+
+fn render_intel_entity_detail(
+    term: &mut dyn TerminalSession,
+    detail: &ApiIntelEntityDetail,
+) -> CliResult<()> {
+    render_intel_entities(term, std::slice::from_ref(&detail.entity))?;
+    render_intel_relationships(term, &detail.relationships)?;
+    term.write_line(&format!(
+        "  Related Timeline Events: {}",
+        detail.timeline_events.len()
+    ))?;
+    for ev in &detail.timeline_events {
+        term.write_line(&format!(
+            "    - {} [{} / {}] ts={} | {}",
+            ev.event_id,
+            ev.kind,
+            ev.platform,
+            ev.source_timestamp_utc.as_deref().unwrap_or("UNAVAILABLE"),
+            ev.summary
+        ))?;
+    }
+    Ok(())
+}
+
+fn render_intel_relationships(
+    term: &mut dyn TerminalSession,
+    rels: &[ApiIntelRelationshipSummary],
+) -> CliResult<()> {
+    term.write_line("")?;
+    term.write_line(&format!("[INTELLIGENCE RELATIONSHIPS ({})]", rels.len()))?;
+    for r in rels {
+        term.write_line(&format!(
+            "  * {} | {} -> {} | {} | state={} (v{}) | score={}/100 | conflicts={} | evidence=[{}]",
+            r.relationship_id,
+            r.source_entity_id,
+            r.target_entity_id,
+            r.classification,
+            r.review_state,
+            r.version,
+            r.score,
+            r.conflicts.len(),
+            r.evidence_ids.join(",")
+        ))?;
+        term.write_line(&format!("    reason: {}", r.explanation))?;
+    }
+    Ok(())
+}
+
+fn render_intel_relationship_detail(
+    term: &mut dyn TerminalSession,
+    detail: &ApiIntelRelationshipDetail,
+) -> CliResult<()> {
+    render_intel_relationships(term, std::slice::from_ref(&detail.relationship))?;
+    term.write_line(&format!(
+        "  Endpoints: {} ({}) <-> {} ({})",
+        detail.source_entity.entity_id,
+        detail.source_entity.redacted_label,
+        detail.target_entity.entity_id,
+        detail.target_entity.redacted_label
+    ))?;
+    if !detail.decisions.is_empty() {
+        term.write_line("  Investigator Review Decisions:")?;
+        for d in &detail.decisions {
+            term.write_line(&format!(
+                "    - {} | {} -> {} by {} at {} | {}",
+                d.decision_id,
+                d.previous_state,
+                d.new_state,
+                d.investigator_id,
+                d.decided_at,
+                d.reason
+            ))?;
+        }
+    }
+    if !detail.history.is_empty() {
+        term.write_line("  Correlation History:")?;
+        for h in &detail.history {
+            term.write_line(&format!(
+                "    - {} | {} | score={}/100 | independent_ev={} | {}",
+                h.history_id, h.classification, h.score, h.independent_evidence_count, h.note
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+fn render_unified_timeline(
+    term: &mut dyn TerminalSession,
+    tl: &ApiUnifiedTimeline,
+) -> CliResult<()> {
+    term.write_line("")?;
+    term.write_line(&format!(
+        "[UNIFIED CASE TIMELINE: {} ({} events; source={}, capture={}, review={}, unavailable_ts={}, confirmed_del={}, missing_not_deleted={})]",
+        tl.case_id,
+        tl.events.len(),
+        tl.source_event_count,
+        tl.collection_event_count,
+        tl.investigator_action_count,
+        tl.unavailable_timestamp_count,
+        tl.confirmed_deletion_count,
+        tl.no_longer_visible_count
+    ))?;
+    for ev in &tl.events {
+        term.write_line(&format!(
+            "  * {} | {} ({}) | {} | src_ts={} | col_ts={} | confirmed_del={} | {}",
+            ev.event_id,
+            ev.kind,
+            ev.origin_category,
+            ev.platform,
+            ev.source_timestamp_utc.as_deref().unwrap_or("UNAVAILABLE"),
+            ev.collected_at,
+            ev.confirmed_deletion,
+            ev.summary
+        ))?;
+    }
+    Ok(())
+}
+
+fn render_intel_query_result(
+    term: &mut dyn TerminalSession,
+    res: &ApiIntelQueryResponse,
+) -> CliResult<()> {
+    term.write_line("")?;
+    term.write_line(&format!(
+        "[CROSS-PLATFORM QUERY: {} (case={})]",
+        res.query_label, res.case_id
+    ))?;
+    for note in &res.summary_notes {
+        term.write_line(&format!("  Note: {note}"))?;
+    }
+    if !res.entities.is_empty() {
+        render_intel_entities(term, &res.entities)?;
+    }
+    if !res.relationships.is_empty() {
+        render_intel_relationships(term, &res.relationships)?;
+    }
+    if !res.timeline_events.is_empty() {
+        term.write_line(&format!(
+            "  Timeline Events ({}):",
+            res.timeline_events.len()
+        ))?;
+        for ev in &res.timeline_events {
+            term.write_line(&format!(
+                "    - {} | {} | ts={} | {}",
+                ev.event_id,
+                ev.kind,
+                ev.source_timestamp_utc.as_deref().unwrap_or("UNAVAILABLE"),
+                ev.summary
+            ))?;
+        }
+    }
     Ok(())
 }

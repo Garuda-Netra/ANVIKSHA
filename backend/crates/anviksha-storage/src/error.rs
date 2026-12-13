@@ -35,6 +35,9 @@ pub enum StorageError {
         entity: &'static str,
         reason: &'static str,
     },
+    VersionConflict {
+        entity: &'static str,
+    },
     TransactionFailure {
         operation: &'static str,
         reason: &'static str,
@@ -69,6 +72,12 @@ impl fmt::Display for StorageError {
             }
             Self::ConstraintViolation { entity, reason } => {
                 write!(f, "database constraint violation on `{entity}`: {reason}")
+            }
+            Self::VersionConflict { entity } => {
+                write!(
+                    f,
+                    "optimistic concurrency version conflict updating `{entity}`"
+                )
             }
             Self::TransactionFailure { operation, reason } => {
                 write!(

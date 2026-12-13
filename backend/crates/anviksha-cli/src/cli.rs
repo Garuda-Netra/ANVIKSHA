@@ -40,6 +40,81 @@ pub enum CliCommand {
     Auth(AuthArgs),
     /// List, inspect, or create authorized investigation cases.
     Cases(CasesArgs),
+    /// Run cross-platform correlation, inspect entities/relationships, review edges, and view timelines.
+    Intel(IntelArgs),
+}
+
+/// Non-interactive intelligence correlation & review subcommands.
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+pub struct IntelArgs {
+    #[command(subcommand)]
+    pub action: IntelCommand,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum IntelCommand {
+    /// Run cross-platform correlation across all case findings and verified vault evidence.
+    Correlate {
+        #[arg(long)]
+        case: Option<String>,
+    },
+    /// List persisted intelligence entities in a case.
+    Entities {
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long)]
+        entity_type: Option<String>,
+    },
+    /// Inspect an individual entity, its adjacent relationships, and timeline events.
+    Entity {
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long)]
+        id: String,
+    },
+    /// List case intelligence relationships filtered by review state or conflicts.
+    Relationships {
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, default_value_t = false)]
+        conflicts_only: bool,
+    },
+    /// Inspect full relationship evidence, review decisions, and correlation history.
+    Relationship {
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long)]
+        id: String,
+    },
+    /// Submit an optimistic-locked human review decision for a relationship.
+    Review {
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        state: String,
+        #[arg(long)]
+        version: u64,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Display the unified chronological case investigation timeline.
+    Timeline {
+        #[arg(long)]
+        case: Option<String>,
+    },
+    /// Query cross-platform profiles, content, conflicts, or multi-source entities.
+    Query {
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        param: Option<String>,
+    },
 }
 
 /// Non-interactive OIDC authentication subcommands.
@@ -172,7 +247,7 @@ pub enum SettingsSectionArg {
 impl CliCommand {
     pub const fn corresponding_main_option(&self) -> Option<MainMenuOption> {
         match self {
-            Self::Interactive | Self::Auth(_) | Self::Cases(_) => None,
+            Self::Interactive | Self::Auth(_) | Self::Cases(_) | Self::Intel(_) => None,
             Self::NormalSearch(_) => Some(MainMenuOption::NormalSearch),
             Self::DeepSearch(_) => Some(MainMenuOption::DeepSearch),
             Self::AdvancedSearch(_) => Some(MainMenuOption::AdvancedDeepSearch),

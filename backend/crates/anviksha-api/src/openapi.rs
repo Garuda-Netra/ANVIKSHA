@@ -82,6 +82,15 @@ pub fn build_openapi_spec() -> Value {
                         "report_version": { "type": "integer", "minimum": 1 },
                         "notes": { "type": "array", "items": { "type": "string" } }
                     }
+                },
+                "ReviewRelationshipRequest": {
+                    "type": "object",
+                    "required": ["review_state", "expected_version", "reason"],
+                    "properties": {
+                        "review_state": { "type": "string", "enum": ["SUGGESTED", "ACCEPTED", "REJECTED", "NEEDS_REVIEW"] },
+                        "expected_version": { "type": "integer", "minimum": 1 },
+                        "reason": { "type": "string", "minLength": 1 }
+                    }
                 }
             }
         },
@@ -236,6 +245,114 @@ pub fn build_openapi_spec() -> Value {
                     "x-required-permissions": ["FINDING_VIEW (case-scoped)"],
                     "responses": {
                         "200": { "description": "Case findings list" },
+                        "401": { "description": "Unauthenticated" },
+                        "403": { "description": "Unauthorized or cross-case denial" },
+                        "404": { "description": "Target case not found" }
+                    }
+                }
+            },
+            "/api/v1/cases/{case_id}/intel/correlate": {
+                "post": {
+                    "summary": "Run cross-platform intelligence extraction and conservative correlation across case findings and verified vault snapshots",
+                    "security": [{ "bearerAuth": [] }],
+                    "x-required-permissions": ["FINDING_MANAGE", "EVIDENCE_VIEW (case-scoped)"],
+                    "responses": {
+                        "200": { "description": "Correlation summary metrics" },
+                        "401": { "description": "Unauthenticated" },
+                        "403": { "description": "Unauthorized or cross-case denial" },
+                        "404": { "description": "Target case not found" }
+                    }
+                }
+            },
+            "/api/v1/cases/{case_id}/intel/entities": {
+                "get": {
+                    "summary": "List persisted case intelligence entities with redacted labels and bounded pagination",
+                    "security": [{ "bearerAuth": [] }],
+                    "x-required-permissions": ["FINDING_VIEW (case-scoped)"],
+                    "responses": {
+                        "200": { "description": "Case intelligence entities" },
+                        "401": { "description": "Unauthenticated" },
+                        "403": { "description": "Unauthorized or cross-case denial" },
+                        "404": { "description": "Target case not found" }
+                    }
+                }
+            },
+            "/api/v1/cases/{case_id}/intel/entities/{entity_id}": {
+                "get": {
+                    "summary": "Retrieve intelligence entity details, connected relationships, and related timeline events",
+                    "security": [{ "bearerAuth": [] }],
+                    "x-required-permissions": ["FINDING_VIEW", "EVIDENCE_VIEW (case-scoped)"],
+                    "responses": {
+                        "200": { "description": "Intelligence entity detail" },
+                        "401": { "description": "Unauthenticated" },
+                        "403": { "description": "Unauthorized or cross-case denial" },
+                        "404": { "description": "Entity or case not found" }
+                    }
+                }
+            },
+            "/api/v1/cases/{case_id}/intel/relationships": {
+                "get": {
+                    "summary": "List case intelligence relationships filtered by review_state, classification, or unresolved conflicts",
+                    "security": [{ "bearerAuth": [] }],
+                    "x-required-permissions": ["FINDING_VIEW (case-scoped)"],
+                    "responses": {
+                        "200": { "description": "Case intelligence relationships" },
+                        "401": { "description": "Unauthenticated" },
+                        "403": { "description": "Unauthorized or cross-case denial" },
+                        "404": { "description": "Target case not found" }
+                    }
+                }
+            },
+            "/api/v1/cases/{case_id}/intel/relationships/{relationship_id}": {
+                "get": {
+                    "summary": "Retrieve relationship detail with endpoints, investigator review decisions, and correlation history",
+                    "security": [{ "bearerAuth": [] }],
+                    "x-required-permissions": ["FINDING_VIEW (case-scoped)"],
+                    "responses": {
+                        "200": { "description": "Relationship detail" },
+                        "401": { "description": "Unauthenticated" },
+                        "403": { "description": "Unauthorized or cross-case denial" },
+                        "404": { "description": "Relationship or case not found" }
+                    }
+                }
+            },
+            "/api/v1/cases/{case_id}/intel/relationships/{relationship_id}/review": {
+                "post": {
+                    "summary": "Submit an optimistic-locked human review decision (SUGGESTED, ACCEPTED, REJECTED, NEEDS_REVIEW)",
+                    "security": [{ "bearerAuth": [] }],
+                    "x-required-permissions": ["FINDING_MANAGE (case-scoped)"],
+                    "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReviewRelationshipRequest" } } } },
+                    "responses": {
+                        "200": { "description": "Updated relationship with incremented version" },
+                        "400": { "description": "Empty reason or invalid review_state" },
+                        "401": { "description": "Unauthenticated" },
+                        "403": { "description": "Unauthorized (e.g. Auditor) or cross-case denial" },
+                        "404": { "description": "Relationship or case not found" },
+                        "409": { "description": "Optimistic concurrency version conflict" }
+                    }
+                }
+            },
+            "/api/v1/cases/{case_id}/intel/query": {
+                "get": {
+                    "summary": "Run structured cross-platform intelligence queries within a single authorized case",
+                    "security": [{ "bearerAuth": [] }],
+                    "x-required-permissions": ["FINDING_VIEW (case-scoped)"],
+                    "responses": {
+                        "200": { "description": "Cross-platform query results" },
+                        "400": { "description": "Unsupported query kind or missing query parameter" },
+                        "401": { "description": "Unauthenticated" },
+                        "403": { "description": "Unauthorized or cross-case denial" },
+                        "404": { "description": "Target case not found" }
+                    }
+                }
+            },
+            "/api/v1/cases/{case_id}/timeline": {
+                "get": {
+                    "summary": "Build unified chronological case timeline preserving unavailable timestamps and deletion vs missing distinctions",
+                    "security": [{ "bearerAuth": [] }],
+                    "x-required-permissions": ["FINDING_VIEW", "EVIDENCE_VIEW (case-scoped)"],
+                    "responses": {
+                        "200": { "description": "Unified chronological case timeline" },
                         "401": { "description": "Unauthenticated" },
                         "403": { "description": "Unauthorized or cross-case denial" },
                         "404": { "description": "Target case not found" }

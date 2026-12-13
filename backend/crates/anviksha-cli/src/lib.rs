@@ -27,9 +27,13 @@ pub mod validation;
 pub mod workflows;
 
 pub use api_client::{
-    AnvikshaApiClient, ApiCaseSummary, ApiConnectorReportSummary, ApiFindingSummary, ApiHealthView,
-    ApiInvestigationDetail, ApiInvestigationExecution, ApiInvestigationSummary, ApiReply,
-    CreateCasePayload, StartDeepInvestigationPayload, StartInvestigationPayload,
+    AnvikshaApiClient, ApiCaseSummary, ApiConnectorReportSummary, ApiCorrelationHistorySummary,
+    ApiCorrelationSummary, ApiFindingSummary, ApiHealthView, ApiIntelConflictSummary,
+    ApiIntelEntityDetail, ApiIntelEntitySummary, ApiIntelQueryResponse, ApiIntelRelationshipDetail,
+    ApiIntelRelationshipSummary, ApiIntelSignalSummary, ApiInvestigationDetail,
+    ApiInvestigationExecution, ApiInvestigationSummary, ApiInvestigatorDecisionSummary, ApiReply,
+    ApiUnifiedTimeline, ApiUnifiedTimelineEventSummary, CreateCasePayload,
+    ReviewRelationshipPayload, StartDeepInvestigationPayload, StartInvestigationPayload,
 };
 pub use app::{run_cli, run_interactive_loop};
 pub use backend::{
@@ -39,8 +43,8 @@ pub use backend::{
     UnconfiguredCliBackend, ADVANCED_SEARCH_SCOPES, DEEP_SEARCH_SCOPES,
 };
 pub use cli::{
-    AuthArgs, AuthCommand, CasesArgs, CasesCommand, CliArgs, CliCommand, NormalInputArg,
-    NormalSearchArgs, ScopeTargetArgs, SettingsSectionArg,
+    AuthArgs, AuthCommand, CasesArgs, CasesCommand, CliArgs, CliCommand, IntelArgs, IntelCommand,
+    NormalInputArg, NormalSearchArgs, ScopeTargetArgs, SettingsSectionArg,
 };
 pub use config::{validate_endpoint_url, CliApiConfig, CliApiConfigSpec};
 pub use error::{CliError, CliResult};
@@ -1247,7 +1251,7 @@ mod tests {
         ));
 
         let adv_req = AdvancedSearchRequest {
-            scope: AdvancedSearchScope::CrossPlatformCorrelation,
+            scope: AdvancedSearchScope::PublicAttackSurface,
             target: validate_extended_input(ExtendedInputKind::Username, "octocat").expect("u"),
         };
         assert!(matches!(
@@ -2583,6 +2587,261 @@ mod tests {
         assert!(s_out.contains("reddit-public"));
         assert!(s_out.contains("ok=4"));
         assert!(!s_out.contains("cli-reddit-jwt"));
+
+        api_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_intel_commands_support_correlation_review_timeline_and_queries() {
+        let (api_url, api_handle) = spawn_mock_http_server(|method, path, _auth, body| {
+            if method == "GET" && path == "/api/v1/auth/session" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-sess-intel",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "investigator_id": "inv-alice",
+                            "username": "alice_analyst",
+                            "role": "ANALYST",
+                            "active": true,
+                            "authorized_case_ids": ["case-a"]
+                        },
+                        "request_id": "req-sess-intel"
+                    }),
+                );
+            }
+            if method == "GET" && path == "/api/v1/cases/case-a" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-case-intel",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "id": "case-a",
+                            "case_code": "CASE-A",
+                            "title": "Intel Case",
+                            "lead_investigator_id": "inv-alice",
+                            "status": "ACTIVE",
+                            "created_at": "2026-12-12T10:00:00Z"
+                        },
+                        "request_id": "req-case-intel"
+                    }),
+                );
+            }
+            if method == "POST" && path == "/api/v1/cases/case-a/intel/correlate" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-corr-1",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "case_id": "case-a",
+                            "entities_persisted": 4,
+                            "relationships_persisted": 2,
+                            "rejected_preserved_count": 1,
+                            "conflict_count": 0,
+                            "history_entries_recorded": 2,
+                            "timeline_event_count": 3,
+                            "assessed_at": "2026-12-12T12:00:00Z"
+                        },
+                        "request_id": "req-corr-1"
+                    }),
+                );
+            }
+            if method == "POST" && path == "/api/v1/cases/case-a/intel/relationships/rel-1/review" {
+                let req_json: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-rev-1",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "relationship_id": "rel-1",
+                            "case_id": "case-a",
+                            "relationship_type": "PROFILES_SHARE_OBSERVED_ATTRIBUTE",
+                            "source_entity_id": "ent-1",
+                            "target_entity_id": "ent-2",
+                            "classification": "WEAK_INDICATOR",
+                            "score": 25,
+                            "review_state": req_json["review_state"],
+                            "version": 2,
+                            "confidence_level": "LOW",
+                            "origin_classification": "PUBLIC_OSINT",
+                            "source_platforms": ["bluesky", "github"],
+                            "source_references": [],
+                            "observed_at_utc": null,
+                            "observed_at_unavailable_reason": "NotExposedBySource",
+                            "collection_timestamp": "2026-12-12T12:00:00Z",
+                            "evidence_ids": ["ev-1", "ev-2"],
+                            "signals": [],
+                            "conflicts": [],
+                            "explanation": "Analytical comparison",
+                            "decisions_count": 1
+                        },
+                        "request_id": "req-rev-1"
+                    }),
+                );
+            }
+            if method == "GET" && path == "/api/v1/cases/case-a/timeline" {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-tl-1",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "case_id": "case-a",
+                            "source_event_count": 1,
+                            "collection_event_count": 1,
+                            "investigator_action_count": 0,
+                            "unavailable_timestamp_count": 1,
+                            "confirmed_deletion_count": 0,
+                            "no_longer_visible_count": 1,
+                            "events": [{
+                                "event_id": "tl-1",
+                                "case_id": "case-a",
+                                "kind": "CONTENT_NO_LONGER_VISIBLE",
+                                "origin_category": "SOURCE_ACTIVITY",
+                                "platform": "bluesky",
+                                "actor_ref": null,
+                                "source_url": null,
+                                "source_timestamp_utc": null,
+                                "source_timestamp_unavailable_reason": "NotExposedBySource",
+                                "collected_at": "2026-12-12T12:00:00Z",
+                                "confirmed_deletion": false,
+                                "historical_state": "NO_LONGER_VISIBLE",
+                                "origin_classification": "PUBLIC_OSINT",
+                                "evidence_ids": ["ev-1"],
+                                "related_entity_ids": ["ent-1"],
+                                "related_relationship_id": null,
+                                "summary": "Item missing on follow-up poll"
+                            }]
+                        },
+                        "request_id": "req-tl-1"
+                    }),
+                );
+            }
+            if method == "GET" && path.starts_with("/api/v1/cases/case-a/intel/query") {
+                return TestMockResponse::json(
+                    "200 OK",
+                    "req-q-1",
+                    json!({
+                        "success": true,
+                        "data": {
+                            "case_id": "case-a",
+                            "query_label": "PROFILES_BY_USERNAME",
+                            "entities": [],
+                            "relationships": [],
+                            "timeline_events": [],
+                            "summary_notes": ["Username match alone never proves same person"]
+                        },
+                        "request_id": "req-q-1"
+                    }),
+                );
+            }
+            TestMockResponse::json(
+                "404 Not Found",
+                "req-404",
+                json!({
+                    "success": false,
+                    "error_code": "NOT_FOUND",
+                    "message": "not found",
+                    "request_id": "req-404"
+                }),
+            )
+        })
+        .await;
+
+        let backend = ApiCliBackend::new(
+            dev_localhost_config(&api_url, None),
+            Arc::new(InMemoryTokenStore::new()),
+        )
+        .expect("backend");
+        let now = current_unix_secs().expect("now");
+        let tokens = StoredTokens::try_new(
+            "cli-intel-jwt",
+            None,
+            None,
+            now + 3600,
+            "https://idp.example",
+            "anviksha-cli-test",
+        )
+        .expect("tokens");
+        backend.attach_tokens(tokens, false).expect("attach");
+
+        // 1. Run `anviksha intel correlate --case case-a`
+        let mut t1 = BufferedTerminal::new(Cursor::new(Vec::<u8>::new()), Vec::new(), 80, false);
+        run_cli(
+            CliArgs {
+                command: Some(CliCommand::Intel(IntelArgs {
+                    action: IntelCommand::Correlate {
+                        case: Some("case-a".to_owned()),
+                    },
+                })),
+            },
+            &mut t1,
+            &backend,
+        )
+        .expect("correlate cli ok");
+        let out1 = String::from_utf8(t1.into_writer()).expect("utf8");
+        assert!(out1.contains("Rejected Preserved    : 1"));
+
+        // 2. Run `anviksha intel review`
+        let mut t2 = BufferedTerminal::new(Cursor::new(Vec::<u8>::new()), Vec::new(), 80, false);
+        run_cli(
+            CliArgs {
+                command: Some(CliCommand::Intel(IntelArgs {
+                    action: IntelCommand::Review {
+                        case: Some("case-a".to_owned()),
+                        id: "rel-1".to_owned(),
+                        state: "REJECTED".to_owned(),
+                        version: 1,
+                        reason: "Coincidental handle".to_owned(),
+                    },
+                })),
+            },
+            &mut t2,
+            &backend,
+        )
+        .expect("review cli ok");
+        let out2 = String::from_utf8(t2.into_writer()).expect("utf8");
+        assert!(out2.contains("state=REJECTED (v2)"));
+
+        // 3. Run `anviksha intel timeline` & `query`
+        let mut t3 = BufferedTerminal::new(Cursor::new(Vec::<u8>::new()), Vec::new(), 80, false);
+        run_cli(
+            CliArgs {
+                command: Some(CliCommand::Intel(IntelArgs {
+                    action: IntelCommand::Timeline {
+                        case: Some("case-a".to_owned()),
+                    },
+                })),
+            },
+            &mut t3,
+            &backend,
+        )
+        .expect("timeline ok");
+        let out3 = String::from_utf8(t3.into_writer()).expect("utf8");
+        assert!(out3.contains("confirmed_del=false"));
+        assert!(out3.contains("missing_not_deleted=1"));
+
+        let mut t4 = BufferedTerminal::new(Cursor::new(Vec::<u8>::new()), Vec::new(), 80, false);
+        run_cli(
+            CliArgs {
+                command: Some(CliCommand::Intel(IntelArgs {
+                    action: IntelCommand::Query {
+                        case: Some("case-a".to_owned()),
+                        kind: "profiles_by_username".to_owned(),
+                        param: Some("alice".to_owned()),
+                    },
+                })),
+            },
+            &mut t4,
+            &backend,
+        )
+        .expect("query ok");
+        let out4 = String::from_utf8(t4.into_writer()).expect("utf8");
+        assert!(out4.contains("PROFILES_BY_USERNAME"));
 
         api_handle.abort();
     }

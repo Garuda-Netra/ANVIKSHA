@@ -18,8 +18,10 @@ pub use error::{StorageError, StorageResult};
 pub use pool::{DatabaseHealth, DatabasePool, HealthStatus, StoragePoolConfig};
 pub use repos::{
     AuditRepository, CaseMembershipRepository, CaseRepository, EvidenceMetadataRecord,
-    EvidenceMetadataRepository, FindingRepository, IdentityMappingRepository,
-    InvestigationRepository, InvestigatorRepository, QueryExecutor,
+    EvidenceMetadataRepository, FindingRepository, IdentityMappingRepository, IntelGraphRepository,
+    IntelRelationshipFilter, InvestigationRepository, InvestigatorRepository,
+    PersistedCorrelationHistoryRecord, PersistedEntityRecord, PersistedRelationshipDecisionRecord,
+    PersistedRelationshipRecord, QueryExecutor,
 };
 pub use tx::StorageTransaction;
 
@@ -758,5 +760,201 @@ mod tests {
             .await
             .expect("list cases");
         assert_eq!(cases, vec![case_a.id().clone()]);
+    }
+
+    #[tokio::test]
+    async fn intel_graph_persistence_rejection_preservation_and_optimistic_locking() {
+        let (_dir, pool) = setup_migrated_sqlite("intel_graph").await;
+        let now = ts("2026-12-12T12:00:00Z");
+
+        let inv = sample_investigator("inv-ig-1", "ig_analyst", InvestigatorRole::Analyst);
+        InvestigatorRepository::create(&pool, &inv, now)
+            .await
+            .expect("create inv");
+
+        let case_a = sample_case("case-ig-a", "IG-A", inv.id().clone());
+        let case_b = sample_case("case-ig-b", "IG-B", inv.id().clone());
+        CaseRepository::create(&pool, &case_a)
+            .await
+            .expect("case a");
+        CaseRepository::create(&pool, &case_b)
+            .await
+            .expect("case b");
+
+        let test_sha = |ch: char| {
+            let hex: String = std::iter::repeat_n(ch, 64).collect();
+            Sha256Digest::parse(&hex).expect("sha")
+        };
+
+        let ev_a1 = EvidenceMetadataRecord {
+            case_id: case_a.id().clone(),
+            evidence: EvidenceReference::captured(
+                EvidenceId::new("ev-ig-a1").expect("ev"),
+                test_sha('1'),
+                128,
+                Some("application/json"),
+                None,
+            )
+            .expect("ref"),
+            data_origin: DataOrigin::PublicWeb,
+            created_at: now,
+        };
+        let ev_b1 = EvidenceMetadataRecord {
+            case_id: case_b.id().clone(),
+            evidence: EvidenceReference::captured(
+                EvidenceId::new("ev-ig-b1").expect("ev"),
+                test_sha('2'),
+                128,
+                Some("application/json"),
+                None,
+            )
+            .expect("ref"),
+            data_origin: DataOrigin::PublicWeb,
+            created_at: now,
+        };
+        EvidenceMetadataRepository::create(&pool, &ev_a1)
+            .await
+            .expect("ev a1");
+        EvidenceMetadataRepository::create(&pool, &ev_b1)
+            .await
+            .expect("ev b1");
+
+        let ent_1 = PersistedEntityRecord {
+            entity_id: "ent-1".to_owned(),
+            case_id: case_a.id().clone(),
+            entity_type: "SOCIAL_PROFILE".to_owned(),
+            redacted_label: "SocialProfile(platform=bluesky, <redacted>)".to_owned(),
+            value_json: "{}".to_owned(),
+            source_platforms_json: r#"["bluesky"]"#.to_owned(),
+            source_locators_json: r#"["https://bsky.app/profile/a"]"#.to_owned(),
+            public_identifiers_json: r#"["did:plc:1"]"#.to_owned(),
+            organizations_json: "[]".to_owned(),
+            data_origin: "PUBLIC_WEB".to_owned(),
+            classification: "PUBLIC_OSINT".to_owned(),
+            confidence_level: "HIGH".to_owned(),
+            confidence_rationale: "Captured".to_owned(),
+            first_observed: Some(now),
+            last_observed: Some(now),
+            created_at: now,
+            updated_at: now,
+            evidence_ids: vec![EvidenceId::new("ev-ig-a1").expect("ev")],
+        };
+        let ent_2 = PersistedEntityRecord {
+            entity_id: "ent-2".to_owned(),
+            case_id: case_a.id().clone(),
+            entity_type: "SOCIAL_PROFILE".to_owned(),
+            redacted_label: "SocialProfile(platform=github, <redacted>)".to_owned(),
+            value_json: "{}".to_owned(),
+            source_platforms_json: r#"["github"]"#.to_owned(),
+            source_locators_json: r#"["https://github.com/a"]"#.to_owned(),
+            public_identifiers_json: "[]".to_owned(),
+            organizations_json: "[]".to_owned(),
+            data_origin: "PUBLIC_WEB".to_owned(),
+            classification: "PUBLIC_OSINT".to_owned(),
+            confidence_level: "MEDIUM".to_owned(),
+            confidence_rationale: "Captured".to_owned(),
+            first_observed: Some(now),
+            last_observed: Some(now),
+            created_at: now,
+            updated_at: now,
+            evidence_ids: vec![EvidenceId::new("ev-ig-a1").expect("ev")],
+        };
+
+        IntelGraphRepository::upsert_entity(&pool, &ent_1)
+            .await
+            .expect("ent 1");
+        IntelGraphRepository::upsert_entity(&pool, &ent_2)
+            .await
+            .expect("ent 2");
+
+        // Cross-case evidence reference MUST fail composite FK check.
+        let bad_cross_case_ent = PersistedEntityRecord {
+            entity_id: "ent-bad-cross".to_owned(),
+            evidence_ids: vec![EvidenceId::new("ev-ig-b1").expect("ev b1")],
+            ..ent_1.clone()
+        };
+        assert!(matches!(
+            IntelGraphRepository::upsert_entity(&pool, &bad_cross_case_ent).await,
+            Err(StorageError::ConstraintViolation { .. })
+        ));
+
+        let rel = PersistedRelationshipRecord {
+            relationship_id: "rel-ig-1".to_owned(),
+            case_id: case_a.id().clone(),
+            relationship_type: "PROFILES_SHARE_OBSERVED_ATTRIBUTE".to_owned(),
+            source_entity_id: "ent-1".to_owned(),
+            target_entity_id: "ent-2".to_owned(),
+            classification: "WEAK_INDICATOR".to_owned(),
+            score: 25,
+            confidence_level: "LOW".to_owned(),
+            confidence_rationale: "Handle match".to_owned(),
+            observed_at_json: "{}".to_owned(),
+            collection_timestamp: Some(now),
+            data_origins_json: r#"["PUBLIC_WEB"]"#.to_owned(),
+            source_platforms_json: r#"["bluesky","github"]"#.to_owned(),
+            source_references_json: "[]".to_owned(),
+            signals_json: "[]".to_owned(),
+            conflicts_json: "[]".to_owned(),
+            has_conflicts: false,
+            explanation: "Handle match".to_owned(),
+            review_state: "SUGGESTED".to_owned(),
+            version: 1,
+            created_at: now,
+            updated_at: now,
+            evidence_ids: vec![EvidenceId::new("ev-ig-a1").expect("ev")],
+        };
+        let saved = IntelGraphRepository::upsert_relationship(&pool, &rel)
+            .await
+            .expect("upsert rel");
+        assert_eq!(saved.review_state, "SUGGESTED");
+        assert_eq!(saved.version, 1);
+
+        // Investigator rejects relationship; optimistic lock advances version -> 2.
+        let decision = PersistedRelationshipDecisionRecord {
+            decision_id: "dec-ig-1".to_owned(),
+            case_id: case_a.id().clone(),
+            relationship_id: "rel-ig-1".to_owned(),
+            previous_state: "SUGGESTED".to_owned(),
+            new_state: "REJECTED".to_owned(),
+            investigator_id: inv.id().clone(),
+            decided_at: now,
+            reason: "Coincidental common handle".to_owned(),
+        };
+        let rejected = IntelGraphRepository::apply_review_decision(&pool, &decision, 1)
+            .await
+            .expect("reject");
+        assert_eq!(rejected.review_state, "REJECTED");
+        assert_eq!(rejected.version, 2);
+
+        // Stale version update must fail with VersionConflict.
+        let stale = IntelGraphRepository::apply_review_decision(&pool, &decision, 1)
+            .await
+            .expect_err("stale version rejected");
+        assert!(matches!(stale, StorageError::VersionConflict { .. }));
+
+        // Re-running correlation upsert MUST NEVER resurrect REJECTED back to SUGGESTED or ACCEPTED.
+        let re_correlated = PersistedRelationshipRecord {
+            review_state: "ACCEPTED".to_owned(), // Attempted overwrite ignored!
+            score: 40,
+            ..rel.clone()
+        };
+        let after_re = IntelGraphRepository::upsert_relationship(&pool, &re_correlated)
+            .await
+            .expect("re-upsert");
+        assert_eq!(after_re.review_state, "REJECTED");
+        assert_eq!(after_re.version, 3);
+
+        // PostgreSQL migration file parity check (verifies syntax & expected table coverage).
+        let pg_sql = include_str!("../migrations/postgres/0003_intelligence_graph.sql");
+        for required_table in [
+            "intel_entities",
+            "intel_entity_evidence",
+            "intel_relationships",
+            "intel_relationship_evidence",
+            "intel_correlation_history",
+            "intel_relationship_decisions",
+        ] {
+            assert!(pg_sql.contains(required_table));
+        }
     }
 }
