@@ -1,2 +1,10 @@
-// Placeholder for feature modules (cases, search, entities, evidence, settings).
-export const FEATURES_STAGE_STATUS = 'planned' as const;
+export { AdvancedSearchPage } from './advanced-search/AdvancedSearchPage';
+export { CasesPage } from './cases/CasesPage';
+export { DashboardPage } from './dashboard/DashboardPage';
+export { DeepSearchPage } from './deep-search/DeepSearchPage';
+export { EvidenceVaultPage } from './evidence/EvidenceVaultPage';
+export { IntelGraphPage } from './intel-graph/IntelGraphPage';
+export { NormalSearchPage } from './normal-search/NormalSearchPage';
+export { ReportsPage } from './reports/ReportsPage';
+export { SettingsPage } from './settings/SettingsPage';
+export { TimelinePage } from './timeline/TimelinePage';

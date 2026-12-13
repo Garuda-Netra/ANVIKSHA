@@ -10,4 +10,9 @@ export const MANUSCRIPT_TOKENS = {
   bronzeBorder: '#C2AC84',
   bronzeAccent: '#8C6239',
   antiqueGold: '#B6892B',
+  sealVerified: '#265C4B',
+  sealObserved: '#9E731D',
+  sealNotFound: '#6E6359',
+  sealRestricted: '#8B261D',
+  sealUnavailable: '#4E4842',
 } as const;

@@ -1,2 +1,12 @@
-// Placeholder for typed API client modules (planned for API integration stage).
-export const API_STAGE_STATUS = 'planned' as const;
+export { AnvikshaApiClient, ApiClientError } from './client';
+export { loadFrontendRuntimeConfig, validateEndpointUrl } from './config';
+export { AnvikshaEndpoints } from './endpoints';
+export {
+  consumePendingPkceHandshake,
+  createAuthorizationRedirectUrl,
+  derivePkceChallengeS256,
+  exchangeOidcAuthorizationCode,
+  parseJwtExpiryMs,
+  resolveOidcEndpoints,
+  stashPendingPkceHandshake,
+} from './oidcPkce';
